@@ -173,6 +173,9 @@ class Settings(BaseSettings):
 
     RESET_TOKEN_EXPIRE_MINUTES: int = 30
 
+    B2C_WEBHOOK_URL: str = ""
+    B2C_WEBHOOK_KEY: str = ""
+
     @property
     def cors_origins_list(self) -> List[str]:
         """Parse comma-separated CORS_ORIGINS into a list."""

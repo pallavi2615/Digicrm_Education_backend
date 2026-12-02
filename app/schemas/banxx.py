@@ -51,6 +51,7 @@ class BanxxPersonalLoanSubmit(BaseModel):
                              self.business_current_turnover, self.business_years, self.business_account]
             if any(v is None for v in required):
                 raise ValueError("Required self-employed business fields are missing")
+        return self
 
 
 class PlatformLenderCreate(BaseModel):
@@ -70,6 +71,22 @@ class PlatformLenderCreate(BaseModel):
     payout_percentage: float = Field(1, gt=0, le=10)
     payout_cycle: str = "monthly"
     notes: Optional[str] = None
+
+
+    @model_validator(mode="after")
+    def validate_limits(self):
+        self.name = self.name.strip()
+        self.short_code = self.short_code.strip()
+        if len(self.name) < 2 or len(self.short_code) < 2:
+            raise ValueError("Lender name and short code must contain at least two characters")
+        for lower, upper, label in (
+            (self.min_ticket_size, self.max_ticket_size, "ticket size"),
+            (self.min_tenure_months, self.max_tenure_months, "tenure"),
+            (self.interest_rate_min, self.interest_rate_max, "interest rate"),
+        ):
+            if lower is not None and upper is not None and lower > upper:
+                raise ValueError(f"Minimum {label} must be at most the maximum")
+        return self
 
 
 class PlatformLenderResponse(PlatformLenderCreate):

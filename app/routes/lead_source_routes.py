@@ -2,7 +2,7 @@
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from sqlalchemy import desc
+from sqlalchemy import and_, case, desc, func
 from typing import List, Optional
 import re
 from datetime import datetime
@@ -11,6 +11,7 @@ from uuid import UUID
 from app.db.database import get_db
 from app.core.deps import get_current_user
 from app.core.permissions import require_feature_permission
+from app.core.scoping import scope_leads
 from app.core.constants import SUPER_ADMIN_ROLE as SA_CONST
 from app.models.user import User
 from app.models.lead import Lead
@@ -159,6 +160,44 @@ def create_campaign(
 # ═══════════════════════════════════════════════════════
 # CONVERSIONS
 # ═══════════════════════════════════════════════════════
+
+@router.get("/performance")
+def lead_source_performance(
+    user: User = Depends(require_feature_permission("leads", "view")),
+    db: Session = Depends(get_db),
+):
+    """Count current CRM leads once, preferring explicit channel attribution."""
+    attribution = _tenant_filter(db.query(
+        LeadConversion.lead_id, LeadConversion.tenant_id,
+        LeadConversion.channel_id, LeadConversion.revenue,
+        func.row_number().over(
+            partition_by=(LeadConversion.tenant_id, LeadConversion.lead_id),
+            order_by=(LeadConversion.occurred_at.desc().nulls_last(), LeadConversion.id.desc()),
+        ).label("rank"),
+    ), LeadConversion, user).filter(LeadConversion.lead_id.isnot(None)).subquery()
+
+    source = func.coalesce(func.nullif(func.lower(func.trim(Lead.source)), ""), "unknown")
+    channel_id = LeadChannel.id
+    source_group = case((channel_id.is_(None), source), else_=None)
+    status = func.coalesce(func.lower(Lead.status), "new")
+    won_revenue = case((status == "won", attribution.c.revenue), else_=0)
+    rows = scope_leads(db.query(Lead), user, db).outerjoin(
+        attribution, and_(attribution.c.lead_id == Lead.id, attribution.c.tenant_id == Lead.tenant_id,
+                          attribution.c.rank == 1),
+    ).outerjoin(
+        LeadChannel, and_(channel_id == attribution.c.channel_id, LeadChannel.tenant_id == Lead.tenant_id),
+    ).with_entities(
+        channel_id.label("channel_id"), source_group.label("source"), Lead.industry_group,
+        status.label("status"), func.count(Lead.id).label("leads"),
+        func.coalesce(func.sum(won_revenue), 0).label("revenue"),
+    ).group_by(channel_id, source_group, Lead.industry_group, status).all()
+
+    return [
+        {"channel_id": row.channel_id, "source": row.source, "industry_group": row.industry_group,
+         "status": row.status, "leads": row.leads, "revenue": float(row.revenue)}
+        for row in rows
+    ]
+
 
 @router.get("/conversions", response_model=List[LeadConversionResponse])
 def list_conversions(

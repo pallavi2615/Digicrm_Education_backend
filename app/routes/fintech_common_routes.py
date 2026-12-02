@@ -53,11 +53,12 @@ def check_feature_access(db: Session, user: User, module_key: str, feature_key: 
         raise HTTPException(403, f"Feature '{feature_key}' not enabled in module '{module_key}'")
 
 # ── tenant-safe lookups ──────────────────────────────────────
-def get_tenant_loan_or_404(db: Session, loan_id: int, user: User) -> LoanApplication:
-    loan = db.query(LoanApplication).filter(
-        LoanApplication.id == loan_id, LoanApplication.tenant_id == user.tenant_id
-    ).first()
-    if not loan or (not is_privileged(user) and loan.agent_id != user.id):
+def get_tenant_loan_or_404(db: Session, loan_id: int, user: User, *, for_update: bool = False) -> LoanApplication:
+    query = scope_loans(db.query(LoanApplication).filter_by(id=loan_id, tenant_id=user.tenant_id), user)
+    if for_update:
+        query = query.with_for_update()
+    loan = query.first()
+    if not loan:
         raise HTTPException(404, "Loan application not found")
     return loan
 

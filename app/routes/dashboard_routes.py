@@ -522,7 +522,8 @@ from app.models.user import User
 from app.models.lead import Lead
 from app.models.proposal import Proposal
 from app.models.audit_log import AuditLog
-from app.models.fintech import Lender, LoanApplication, LoanStage
+from app.models.fintech import Commission, Lender, LoanApplication, LoanStage
+from app.routes.fintech_common_routes import scope_loans
 from sqlalchemy import func
 from app.models.task import Task
 from app.models.tenant import Tenant
@@ -639,8 +640,31 @@ def _resolve_industry_key(
 # ════════════════════════════════════════════════════════════
 # STATS — 10 Cards
 # ════════════════════════════════════════════════════════════
+def _dashboard_loans(query, user, loan_type):
+    query = scope_loans(query.filter(LoanApplication.tenant_id == user.tenant_id), user)
+    if loan_type and loan_type != "all":
+        from app.services.loan_products import ALIASES, normalize_loan_type
+
+        key = normalize_loan_type(loan_type)
+        names = ALIASES.get(key, (loan_type.strip().lower(),))
+        query = query.filter(func.lower(func.replace(LoanApplication.loan_type, "_", " ")).in_(names))
+    return query
+
+
+def _disbursements(query, user, loan_type, cutoff):
+    return _dashboard_loans(query, user, loan_type).filter(
+        LoanApplication.stage == LoanStage.DISBURSED,
+        LoanApplication.disbursed_amount > 0,
+        LoanApplication.disbursed_at >= cutoff,
+        LoanApplication.disbursed_at <= datetime.utcnow(),
+    )
+
+
 @router.get("/stats")
 def get_dashboard_stats(
+    metric: Optional[str] = Query(None),
+    days: int = Query(30, ge=1, le=365),
+    loan_type: Optional[str] = Query(None),
     user: User = Depends(require_feature_permission("dashboard", "view")),
     db: Session = Depends(get_db),
 ):
@@ -695,6 +719,26 @@ def get_dashboard_stats(
         or 0
     )
 
+    loan_metrics = {}
+    if metric == "loans":
+        cutoff = datetime.utcnow() - timedelta(days=days)
+        loans = _dashboard_loans(db.query(LoanApplication), user, loan_type)
+        applications = loans.filter(LoanApplication.created_at >= cutoff)
+        disbursed = _disbursements(db.query(LoanApplication), user, loan_type, cutoff)
+        received = db.query(func.coalesce(func.sum(Commission.received_amount), 0)).join(
+            LoanApplication, LoanApplication.id == Commission.loan_id,
+        ).filter(Commission.tenant_id == user.tenant_id,
+                 Commission.received_date >= cutoff, Commission.received_date <= datetime.utcnow(),
+                 LoanApplication.stage == LoanStage.DISBURSED)
+        loan_metrics = {
+            "applications": applications.count(),
+            "approved": applications.filter(LoanApplication.stage.in_(
+                [LoanStage.SANCTIONED, LoanStage.DISBURSED],
+            )).count(),
+            "disbursed": float(disbursed.with_entities(func.coalesce(func.sum(LoanApplication.disbursed_amount), 0)).scalar()),
+            "commission_earned": float(_dashboard_loans(received, user, loan_type).scalar()),
+        }
+
     return {
         "total_leads": total_leads,
         "qualified": qualified,
@@ -706,6 +750,7 @@ def get_dashboard_stats(
         "avg_deal_size": float(avg_deal_size),
         "conversion_rate": round(conversion_rate, 2),
         "tasks_today": tasks_today,
+        **loan_metrics,
     }
 
 
@@ -715,6 +760,9 @@ def get_dashboard_stats(
 @router.get("/revenue-chart")
 def get_revenue_chart(
     months: int = Query(12, ge=1, le=24),
+    metric: Optional[str] = Query(None),
+    days: int = Query(30, ge=1, le=365),
+    loan_type: Optional[str] = Query(None),
     user: User = Depends(require_feature_permission("dashboard", "view")),
     db: Session = Depends(get_db),
 ):
@@ -725,19 +773,22 @@ def get_revenue_chart(
     end_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     start_month = end_month - relativedelta(months=months - 1)
 
-    results = (
-        query
-        .filter(Proposal.accepted_at >= start_month)
-        .with_entities(
-            extract("year", Proposal.accepted_at).label("year"),
-            extract("month", Proposal.accepted_at).label("month"),
-            func.sum(Proposal.amount).label("revenue"),
-            func.count(Proposal.id).label("count"),
-        )
-        .group_by("year", "month")
-        .order_by("year", "month")
-        .all()
-    )
+    if metric == "loans":
+        cutoff = now - timedelta(days=days)
+        start_month = cutoff.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        months = (now.year - cutoff.year) * 12 + now.month - cutoff.month + 1
+        query = _disbursements(db.query(LoanApplication), user, loan_type, cutoff)
+        event_date, amount, row_id = LoanApplication.disbursed_at, LoanApplication.disbursed_amount, LoanApplication.id
+    else:
+        query = query.filter(Proposal.accepted_at >= start_month)
+        event_date, amount, row_id = Proposal.accepted_at, Proposal.amount, Proposal.id
+
+    results = query.with_entities(
+        extract("year", event_date).label("year"),
+        extract("month", event_date).label("month"),
+        func.sum(amount).label("revenue"),
+        func.count(row_id).label("count"),
+    ).group_by("year", "month").order_by("year", "month").all()
 
     data_map = {}
     for row in results:
@@ -1213,17 +1264,9 @@ def get_top_lenders(
         Lender.name,
         func.coalesce(func.sum(LoanApplication.disbursed_amount), 0).label("disbursed"),
         func.count(LoanApplication.id).label("deal_count"),
-    ).join(
-        LoanApplication, LoanApplication.lender_id == Lender.id, isouter=True
-    ).filter(
-        Lender.tenant_id == user.tenant_id,
-        LoanApplication.stage == LoanStage.DISBURSED,
-        LoanApplication.disbursed_at >= cutoff,
-    )
-    
-    if loan_type and loan_type != "all":
-        q = q.filter(LoanApplication.loan_type == loan_type)
-    
+    ).join(LoanApplication, LoanApplication.lender_id == Lender.id).filter(Lender.tenant_id == user.tenant_id)
+    q = _disbursements(q, user, loan_type, cutoff)
+
     rows = q.group_by(Lender.id, Lender.name).order_by(func.sum(LoanApplication.disbursed_amount).desc()).limit(limit).all()
     
     total = sum(float(r.disbursed or 0) for r in rows) or 1.0
@@ -1247,6 +1290,7 @@ def get_top_lenders(
 def get_loan_types(
     days: Optional[int] = Query(30, ge=1, le=365),
     country: Optional[str] = Query(None),
+    loan_type: Optional[str] = Query(None),
     user: User = Depends(require_feature_permission("dashboard", "view")),
     db: Session = Depends(get_db),
 ):
@@ -1257,10 +1301,8 @@ def get_loan_types(
         LoanApplication.loan_type,
         func.count(LoanApplication.id).label("count"),
         func.coalesce(func.sum(LoanApplication.disbursed_amount), 0).label("amount"),
-    ).filter(
-        LoanApplication.tenant_id == user.tenant_id,
-        LoanApplication.disbursed_at >= cutoff,
     )
+    q = _disbursements(q, user, loan_type, cutoff)
     
     rows = q.group_by(LoanApplication.loan_type).order_by(func.sum(LoanApplication.disbursed_amount).desc()).all()
     

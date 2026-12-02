@@ -247,10 +247,10 @@ def friendly_provider_error(msg: Optional[str], doc_type: Optional[str] = None) 
     if "iwb001" in low or "insufficient wallet" in low:
         return ("The DigiVerification provider wallet has insufficient balance. "
                 "Recharge it in your DigiVerification dashboard and retry (nothing was charged here).")
-    if "not detected" in low or "document not" in low:
+    if "not detected" in low or "document not" in low or "could not detect" in low:
         what = {"pan": "PAN card", "aadhaar": "Aadhaar card"}.get((doc_type or "").lower(), "document")
-        return (f"The provider could not detect a {what} in this image. Upload a clear, full-size, well-lit photo "
-                "of the whole card (not a thumbnail, screenshot or cropped image).")
+        return (f"OCR ran, but the provider could not identify the {what}. "
+                "Try the original, upright image of the full front side, then use Read & verify.")
     if "validation failed" in low and "doc_back_image" in low:
         return "The provider requires a back image for this document type."
     return m or "Verification failed"
