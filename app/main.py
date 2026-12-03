@@ -97,6 +97,7 @@ from app.routes import (
 from app.routes import b2c_integration_routes
 from app.routes import lead_qualification_routes
 from app.routes import banxx_lenders_routes
+from app.services.banxx_service import sync_recent_banxx_offers
 
 logger = logging.getLogger(__name__)
 
@@ -187,6 +188,7 @@ app.include_router(launch_routes.router, prefix=settings.API_V1_PREFIX)
 app.include_router(role_routes.router, prefix=settings.API_V1_PREFIX)
 app.include_router(fintech_commission_routes.router, prefix=f"{settings.API_V1_PREFIX}/fintech")
 app.include_router(fintech_kyc_routes.router, prefix=f"{settings.API_V1_PREFIX}/fintech")
+app.include_router(banxx_lenders_routes.router, prefix=settings.API_V1_PREFIX)
 app.include_router(fintech_lender_routes.router, prefix=f"{settings.API_V1_PREFIX}/fintech")
 app.include_router(fintech_loan_routes.router, prefix=f"{settings.API_V1_PREFIX}/fintech")
 app.include_router(fintech_credit_checks_routes.router, prefix=f"{settings.API_V1_PREFIX}/fintech")
@@ -194,7 +196,7 @@ app.include_router(status_label_routes.router, prefix=f"{settings.API_V1_PREFIX}
 app.include_router(verification_settings_routes.router, prefix=settings.API_V1_PREFIX)
 app.include_router(b2c_integration_routes.router, prefix=settings.API_V1_PREFIX)
 app.include_router(lead_qualification_routes.router, prefix=settings.API_V1_PREFIX)
-app.include_router(banxx_lenders_routes.router, prefix=settings.API_V1_PREFIX)
+
 
 # Public webhook (no /api/v1 prefix)
 app.include_router(webhook_routes.router)                    
@@ -229,6 +231,8 @@ def startup_event():
         id='sla_breach_checker',
         replace_existing=True
     )
+    scheduler.add_job(sync_recent_banxx_offers, "interval", minutes=1,
+                      id="banxx_offer_sync", replace_existing=True, max_instances=1, coalesce=True)
     scheduler.start()
     logger.info(" Started SLA Breach Checker Background Job")
 

@@ -1137,15 +1137,51 @@ def loan_criteria_overrides(db: Session, loan: LoanApplication) -> Optional[dict
     return tenant_criteria_overrides(db, loan.tenant_id, loan_products.normalize_loan_type(loan.loan_type))
 
 
-def loan_criteria(db: Session, loan: LoanApplication) -> List[dict]:
-    """Every eligibility rule of this loan's type evaluated on the application as it is now."""
+def loan_criteria(db: Session, loan: LoanApplication, *, include_lender: bool = True) -> List[dict]:
+    from app.services.lender_directory import lender_policy
+
+    lender = lender_policy(db, loan.tenant_id, loan.lender_id) if include_lender else None
     if not loan_products.normalize_loan_type(loan.loan_type):
-        return []
-    lender = db.query(Lender).filter(Lender.id == loan.lender_id).first() if loan.lender_id else None
+        if lender is None:
+            return []
+        from app.services.lender_directory import matching_issue
+
+        issue = matching_issue(lender, loan.loan_type, loan.loan_amount, loan.tenure_months)
+        return [{"id": "lender_match", "label": "Lender eligibility", "ok": False, "message": issue}] if issue else []
+    get = loan_products.getter_for_loan(loan)
+    score = loan.cibil_score
+    if score is None and loan.id is not None:
+        latest = db.query(CreditCheck.cibil_score).filter(
+            CreditCheck.loan_id == loan.id, CreditCheck.tenant_id == loan.tenant_id,
+            CreditCheck.cibil_score.isnot(None),
+        ).order_by(CreditCheck.id.desc()).first()
+        score = latest.cibil_score if latest else None
     return loan_products.evaluate_criteria(
-        loan.loan_type, loan_products.getter_for_loan(loan),
+        loan.loan_type, lambda key: score if key == "cibil_score" else get(key),
         lender=lender, overrides=loan_criteria_overrides(db, loan),
     )
+
+
+def eligibility_blockers(
+    db: Session, loan: LoanApplication, *, include_lender: bool = True, offer_discovery: bool = False,
+) -> List[dict]:
+    # Banxx returns the price. A rate-dependent check can only run once terms are known.
+    awaiting_price = offer_discovery and loan.interest_rate is None
+    missing = loan_products.missing_required_fields(loan)
+    for field in ("loan_type", "loan_amount", "tenure_months", "interest_rate"):
+        if field == "interest_rate" and awaiting_price:
+            continue
+        if getattr(loan, field) in (None, ""):
+            missing.append(field.replace("_", " ").title())
+    if awaiting_price and loan.existing_emis is None:
+        missing.append("Existing EMIs (enter 0 if none)")
+    blockers = [{"type": "missing_fields", "fields": missing,
+                 "message": f"Complete application details: {', '.join(missing)}"}] if missing else []
+    return blockers + [
+        {"type": "eligibility", "rule": rule["id"], "message": rule["message"]}
+        for rule in loan_criteria(db, loan, include_lender=include_lender)
+        if rule["ok"] is not True and not (awaiting_price and rule["id"] == "foir")
+    ]
 
 
 CORE_FIELD_LABELS = {
@@ -1174,7 +1210,7 @@ def submission_readiness(db: Session, loan: LoanApplication) -> dict:
     # 2. ELIGIBILITY – the applicant must meet the criteria of the loan type (age, income, FOIR, LTV, score, lender limits ...)
     criteria = loan_criteria(db, loan)
     for r in criteria:
-        if r["ok"] is False:
+        if r["ok"] is not True:
             blockers.append({"type": "eligibility", "rule": r["id"], "message": f"Criteria not met: {r['message']}"})
 
     # 3. documents – only REQUIRED groups block submission
@@ -1293,13 +1329,17 @@ def collect_lead_answers(db: Session, lead: Any) -> dict:
                 if v not in (None, "") and _norm(k) not in merged:
                     merged[_norm(k)] = v
 
-    try:
-        from app.models.lead_qualification import LeadQualificationResponse as R
-        rows = db.query(R).filter(R.lead_id == lead.id, R.tenant_id == lead.tenant_id).order_by(R.submitted_at.desc()).all()
-        for r in rows:
-            feed(r.answers)
-    except Exception:                                   # qualification module not installed / no table
-        pass
+    from app.models.lead_qualification import LeadQualificationForm, LeadQualificationResponse
+
+    rows = db.query(LeadQualificationResponse, LeadQualificationForm).join(
+        LeadQualificationForm, LeadQualificationForm.id == LeadQualificationResponse.form_id,
+    ).filter(
+        LeadQualificationResponse.lead_id == lead.id, LeadQualificationResponse.tenant_id == lead.tenant_id,
+    ).order_by(LeadQualificationResponse.submitted_at.desc(), LeadQualificationResponse.id.desc())
+    for response, form in rows:
+        feed(response.answers)
+        feed({field["label"]: response.answers.get(field.get("key"))
+              for field in (form.fields or []) if field.get("label")})
     feed(getattr(lead, "custom_fields", None))
     return merged
 
@@ -1344,11 +1384,10 @@ def _employment_from_text(v) -> Optional[str]:
 def apply_lead_data(loan: LoanApplication, lead: Any, answers: dict) -> bool:
     """Fill EMPTY loan fields from the lead + qualification answers. Never overwrites what is already there.
     Returns True if anything changed."""
-    before = (loan.loan_type, loan.applicant_pan, loan.applicant_dob, loan.employment_type, loan.monthly_income,
-              loan.loan_amount, loan.tenure_months, dict(loan.custom_fields or {}))
+    before = {column.key: getattr(loan, column.key) for column in LoanApplication.__table__.columns}
 
     if not loan.loan_type:
-        raw = _pick(answers, "loan_type")
+        raw = _pick(answers, "loan_type") or getattr(lead, "loan_type", None)
         if raw:
             loan.loan_type = loan_products.canonical_label(str(raw))
     if not loan.applicant_pan:
@@ -1380,6 +1419,10 @@ def apply_lead_data(loan: LoanApplication, lead: Any, answers: dict) -> bool:
             loan.tenure_months = int(t_)
     if not loan.company_name:
         loan.company_name = _pick(answers, "company") or getattr(lead, "company_name", None)
+    for key in ("pincode", "residential_pincode", "office_pincode"):
+        value = answers.get(_norm(key))
+        if value not in (None, "") and key not in (loan.custom_fields or {}):
+            loan.custom_fields = {**(loan.custom_fields or {}), key: value}
 
     # every other answer that matches a field of THIS loan type's form (by key or by label)
     key = loan_products.normalize_loan_type(loan.loan_type)
@@ -1397,9 +1440,7 @@ def apply_lead_data(loan: LoanApplication, lead: Any, answers: dict) -> bool:
             elif f["key"] not in (loan.custom_fields or {}):
                 loan.custom_fields = {**(loan.custom_fields or {}), f["key"]: conv}
 
-    after = (loan.loan_type, loan.applicant_pan, loan.applicant_dob, loan.employment_type, loan.monthly_income,
-             loan.loan_amount, loan.tenure_months, dict(loan.custom_fields or {}))
-    return before != after
+    return any(getattr(loan, field) != value for field, value in before.items())
 
 
 def sync_loan_from_lead(db: Session, loan: LoanApplication, lead: Any) -> bool:
@@ -1415,6 +1456,8 @@ def create_draft_from_lead(db: Session, lead: Any, user_id: int) -> LoanApplicat
     """Won lead -> loan application. The loan TYPE chosen during lead qualification decides which
     form / documents / lenders / criteria the agent sees next, so the qualification answers
     (loan type, DOB, PAN, employment, income ...) are carried over here."""
+    # Serialize draft creation for this lead with the manual from-lead route.
+    db.query(type(lead)).filter_by(id=lead.id).with_for_update().one()
     existing = db.query(LoanApplication).filter(
         LoanApplication.tenant_id == lead.tenant_id, LoanApplication.lead_id == lead.id
     ).first()
@@ -1422,8 +1465,10 @@ def create_draft_from_lead(db: Session, lead: Any, user_id: int) -> LoanApplicat
         return existing
 
     answers = collect_lead_answers(db, lead)
-    amount = _first(lead, ("deal_value", "value", "amount", "expected_value", "estimated_value", "budget")) \
-        or _num(_pick(answers, "amount"))
+    amount = loan_products._num(_pick(answers, "amount")) or loan_products._num(_first(
+        lead, ("deal_value", "value", "amount", "expected_value", "estimated_value", "budget")
+    ))
+    amount = amount if amount and amount > 0 else None
     owner = _first(lead, ("assigned_to", "owner_id", "agent_id")) or user_id
 
     loan = LoanApplication(
@@ -1440,6 +1485,9 @@ def create_draft_from_lead(db: Session, lead: Any, user_id: int) -> LoanApplicat
         custom_fields={"_lead_synced": True},
     )
     apply_lead_data(loan, lead, answers)
+    if (loan.loan_amount and loan.loan_amount > 0 and loan.interest_rate is not None
+            and 0 <= loan.interest_rate <= 50 and loan.tenure_months and 0 < loan.tenure_months <= 360):
+        loan.emi_amount = calc_emi(loan.loan_amount, loan.interest_rate, loan.tenure_months)
     db.add(loan)
     db.flush()
     record_history(db, loan, None, LoanStage.DOCS_PENDING.value, user_id, "Created from won lead")

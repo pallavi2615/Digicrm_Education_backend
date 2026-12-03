@@ -21,7 +21,7 @@ import mimetypes
 import os
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter,BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import desc
@@ -62,8 +62,45 @@ def _with_ocr(db: Session, user: User, doc: KYCDocument) -> KYCDocument:
 
 
 # ───────────────────────────── upload (+ OCR) ─────────────────────────────
+# @router.post("/kyc/upload", response_model=KYCUploadResponse, status_code=201)
+# async def upload_kyc(
+#     loan_id: int = Form(...),
+#     doc_type: str = Form(...),
+#     doc_label: Optional[str] = Form(None),
+#     applicant_type: Optional[str] = Form(None),            # "applicant" | "co_applicant"
+#     file: UploadFile = File(...),
+#     db: Session = Depends(get_db),
+#     user: User = Depends(get_current_user),
+# ):
+#     check_feature_access(db, user, "kyc", "upload")
+#     loan = get_tenant_loan_or_404(db, loan_id, user)
+#     if loan.stage == LoanStage.DISBURSED:
+#         raise HTTPException(409, "Loan already disbursed")
+
+#     unique, size, ext = await save_upload(file, KYC_DIR)
+
+#     doc = KYCDocument(
+#         tenant_id=user.tenant_id, loan_id=loan_id, doc_type=doc_type.strip().lower(), doc_label=doc_label,
+#         file_name=file.filename, file_url=unique, file_size=size, file_type=ext,
+#         uploaded_by=user.id, status=DocStatus.PENDING,
+#     )
+#     db.add(doc)
+#     db.commit()
+#     db.refresh(doc)
+
+#     # OCR + verification (blocking HTTP calls ➜ run in a worker thread). Never raises:
+#     # if anything goes wrong the document simply stays PENDING with the reason in `ocr`.
+#     summary = await run_in_threadpool(
+#         process_document, db, user, loan, doc, stored_path(KYC_DIR, unique),
+#         holder=applicant_type, trigger="upload",
+#     )
+#     db.refresh(doc)
+#     doc.ocr = summary
+#     return doc
+
 @router.post("/kyc/upload", response_model=KYCUploadResponse, status_code=201)
 async def upload_kyc(
+    background_tasks: BackgroundTasks, # 2. Add this parameter
     loan_id: int = Form(...),
     doc_type: str = Form(...),
     doc_label: Optional[str] = Form(None),
@@ -88,14 +125,22 @@ async def upload_kyc(
     db.commit()
     db.refresh(doc)
 
-    # OCR + verification (blocking HTTP calls ➜ run in a worker thread). Never raises:
-    # if anything goes wrong the document simply stays PENDING with the reason in `ocr`.
-    summary = await run_in_threadpool(
-        process_document, db, user, loan, doc, stored_path(KYC_DIR, unique),
-        holder=applicant_type, trigger="upload",
+    # 3. Offload OCR to background task instead of awaiting it
+    background_tasks.add_task(
+        process_document, 
+        db, 
+        user, 
+        loan, 
+        doc, 
+        stored_path(KYC_DIR, unique),
+        holder=applicant_type, 
+        trigger="upload"
     )
-    db.refresh(doc)
-    doc.ocr = summary
+    
+    # 4. Return the doc immediately. 
+    # The frontend will get this response instantly, and the UI will stop showing "pending".
+    # The OCR result will be fetched when the frontend refreshes the list or opens the document.
+    doc.ocr = {"status": "processing", "message": "OCR is running in the background"}
     return doc
 
 

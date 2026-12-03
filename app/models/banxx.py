@@ -74,3 +74,22 @@ class PlatformLender(Base):
     created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"))
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+
+class BanxxLender(Base):
+    """Public lender identity discovered from the partner's offer responses."""
+    __tablename__ = "banxx_lenders"
+
+    provider_lender_id = Column(Integer, primary_key=True, autoincrement=False)
+    name = Column(String(200), nullable=False)
+    logo_url = Column(Text)
+    last_seen_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class PlatformLenderLink(Base):
+    """Connect a shared lender to the tenant record used by loans and commissions."""
+    __tablename__ = "platform_lender_links"
+
+    platform_lender_id = Column(Integer, ForeignKey("platform_lenders.id", ondelete="CASCADE"), primary_key=True)
+    tenant_id = Column(Integer, ForeignKey("tenants.id", ondelete="CASCADE"), primary_key=True)
+    lender_id = Column(Integer, ForeignKey("lenders.id", ondelete="CASCADE"), nullable=False, unique=True)

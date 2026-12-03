@@ -18,6 +18,7 @@ Pure python – no DB, no FastAPI – so it is easy to unit-test and to extend: 
 from __future__ import annotations
 
 from datetime import date, datetime
+from math import isfinite
 from typing import Any, Callable, Dict, List, Optional
 
 # ───────────────────────── loan type names ─────────────────────────
@@ -459,9 +460,7 @@ def getter_for_loan(loan: Any) -> Callable[[str], Any]:
     custom = getattr(loan, "custom_fields", None) or {}
 
     def get(key: str):
-        if key in custom and custom[key] not in (None, ""):
-            return custom[key]
-        v = getattr(loan, key, None)
+        v = getattr(loan, key) if hasattr(loan, key) else custom.get(key)
         return getattr(v, "value", v)
     return get
 
@@ -564,7 +563,8 @@ LTV_BASE_NAME = {"property_value": "property value", "vehicle_price": "vehicle p
 
 def _num(v: Any) -> Optional[float]:
     try:
-        return float(str(v).replace(",", "").replace("₹", "").strip()) if v not in (None, "") else None
+        value = float(str(v).replace(",", "").replace("₹", "").strip())
+        return value if isfinite(value) else None
     except (TypeError, ValueError):
         return None
 
@@ -641,12 +641,12 @@ def evaluate_criteria(loan_type: Optional[str], get: Callable[[str], Any], *, le
 
     # ── amount / tenure limits ──
     lo, hi = c.get("min_amount", p["amount"]["min"]), c.get("max_amount", p["amount"]["max"])
-    if amt:
+    if amt is not None:
         ok = lo <= amt <= hi
         add("amount", "Loan amount", ok, f"Loan amount {_money(amt)} is " + (f"within {_money(lo)} – {_money(hi)}" if ok
             else f"outside the {name} range of {_money(lo)} – {_money(hi)}"))
     tlo, thi = c.get("min_tenure", p["tenure"]["min"]), c.get("max_tenure", p["tenure"]["max"])
-    if months:
+    if months is not None:
         ok = tlo <= months <= thi
         add("tenure", "Tenure", ok, f"Tenure {months:g} months is " + (f"within {tlo}–{thi} months" if ok
             else f"outside the {name} range of {tlo}–{thi} months"))
@@ -671,13 +671,17 @@ def evaluate_criteria(loan_type: Optional[str], get: Callable[[str], Any], *, le
 
     # ── income / experience / business strength ──
     inc = _num(get("monthly_income"))
+    if c.get("min_income") and inc is None:
+        add("income", "Monthly income", None, "Monthly income is required")
     if c.get("min_income") and inc is not None:
         ok = inc >= c["min_income"]
         add("income", "Monthly income", ok, f"Monthly income {_money(inc)} " + (f"meets the minimum of {_money(c['min_income'])}" if ok
             else f"is below the minimum of {_money(c['min_income'])} for {name}"))
     if c.get("min_coapp_income"):
         co = _num(get("co_applicant_income"))
-        if co is not None:
+        if co is None:
+            add("coapp_income", "Co-applicant income", None, "Co-applicant income is required")
+        else:
             ok = co >= c["min_coapp_income"]
             add("coapp_income", "Co-applicant income", ok, f"Co-applicant income {_money(co)} " + (
                 f"meets the minimum of {_money(c['min_coapp_income'])}" if ok else f"is below the minimum of {_money(c['min_coapp_income'])}"))
@@ -691,13 +695,17 @@ def evaluate_criteria(loan_type: Optional[str], get: Callable[[str], Any], *, le
                 "meets the minimum" if ok else f"is below the minimum of {c['min_experience_years']} year(s)"))
     if c.get("min_vintage_years"):
         v = _num(get("business_vintage_years"))
-        if v is not None:
+        if v is None:
+            add("vintage", "Business vintage", None, "Business vintage is required")
+        else:
             ok = v >= c["min_vintage_years"]
             add("vintage", "Business vintage", ok, f"Business vintage {v:g} year(s) " + (
                 "meets the minimum" if ok else f"is below the minimum of {c['min_vintage_years']} year(s)"))
     if c.get("min_turnover"):
         t = _num(get("annual_turnover"))
-        if t is not None:
+        if t is None:
+            add("turnover", "Annual turnover", None, "Annual turnover is required")
+        else:
             ok = t >= c["min_turnover"]
             add("turnover", "Annual turnover", ok, f"Annual turnover {_money(t)} " + (
                 "meets the minimum" if ok else f"is below the minimum of {_money(c['min_turnover'])}"))
@@ -713,10 +721,13 @@ def evaluate_criteria(loan_type: Optional[str], get: Callable[[str], Any], *, le
                 else f"is below the minimum of {c['min_cibil']} for {name}"))
 
     # ── FOIR (existing EMIs + this EMI) / income ──
-    if c.get("max_foir") and inc:
-        emi = _num(get("emi_amount")) or emi_amount(amt, rate, months)
-        if emi:
-            foir = ((_num(get("existing_emis")) or 0) + emi) / inc * 100
+    if c.get("max_foir"):
+        existing_emis = _num(get("existing_emis"))
+        emi = emi_amount(amt, rate, months) if rate is not None and 0 <= rate <= 50 and months and 0 < months <= 360 else None
+        if not inc or inc < 0 or emi is None or existing_emis is None:
+            add("foir", "EMI-to-income (FOIR)", None, "Income, existing EMIs and proposed loan terms are required (enter 0 if there are no existing EMIs)")
+        else:
+            foir = (existing_emis + emi) / inc * 100
             ok = foir <= c["max_foir"]
             add("foir", "EMI-to-income (FOIR)", ok, f"FOIR {foir:.0f}% " + (f"is within the limit of {c['max_foir']}%" if ok
                 else f"exceeds the limit of {c['max_foir']}% – reduce the amount or extend the tenure"))
@@ -728,9 +739,11 @@ def evaluate_criteria(loan_type: Optional[str], get: Callable[[str], Any], *, le
         limit = c.get("max_ltv")
         for upto, pct in (c.get("ltv_slabs") or []):
             if upto is None or amt <= upto:
-                limit = pct
+                limit = min(limit, pct) if limit is not None and "max_ltv" in (overrides or {}) else pct
                 break
-        if limit and base:
+        if limit and (base is None or base <= 0):
+            add("ltv", "Loan-to-value (LTV)", None, "A positive asset value is required")
+        elif limit:
             ltv = amt / base * 100
             ok = ltv <= limit + 0.01
             add("ltv", "Loan-to-value (LTV)", ok, f"LTV {ltv:.0f}% of the {LTV_BASE_NAME.get(base_key, 'asset value')} " + (
@@ -743,12 +756,14 @@ def evaluate_criteria(loan_type: Optional[str], get: Callable[[str], Any], *, le
             add("vehicle_age", "Vehicle age", False, "Manufacturing year is required for a used vehicle")
         else:
             va = today.year - int(yr)
-            ok = va <= c["max_vehicle_age_years"]
+            ok = 0 <= va <= c["max_vehicle_age_years"] and int(yr) == yr
             add("vehicle_age", "Vehicle age", ok, f"Vehicle is {va} year(s) old " + (
                 "(within limit)" if ok else f"– maximum {c['max_vehicle_age_years']} years for a used vehicle"))
     for fkey, allowed in (c.get("allowed_values") or {}).items():
         val = get(fkey)
-        if val not in (None, ""):
+        if val in (None, ""):
+            add(f"allowed_{fkey}", fkey, None, f"Enter a value for {fkey.replace('_', ' ')}")
+        else:
             ok = str(val).strip().lower() in [a.lower() for a in allowed]
             fl = next((f["label"] for f in product_fields(key) if f["key"] == fkey), fkey)
             add(f"allowed_{fkey}", fl, ok, f"{fl}: {val} " + ("is acceptable" if ok else f"is not accepted – must be one of: {', '.join(allowed)}"))
@@ -756,6 +771,8 @@ def evaluate_criteria(loan_type: Optional[str], get: Callable[[str], Any], *, le
     # ── selected lender ──
     if lender is not None:
         lname = getattr(lender, "name", "Selected lender")
+        if not lender.is_active:
+            add("lender_active", "Active lender", False, f"{lname} is inactive")
         if not lender_offers(lender, loan_type):
             add("lender_product", "Lender offers this loan", False, f"{lname} does not offer {name}")
         if amt:
@@ -768,6 +785,6 @@ def evaluate_criteria(loan_type: Optional[str], get: Callable[[str], Any], *, le
             if (lo_m and months < lo_m) or (hi_m and months > hi_m):
                 add("lender_tenure", "Lender tenure", False, f"{lname} allows {lo_m or '—'}–{hi_m or '—'} months; requested {months:g}")
         r_lo, r_hi = getattr(lender, "interest_rate_min", None), getattr(lender, "interest_rate_max", None)
-        if rate is not None and r_lo is not None and r_hi is not None and not (r_lo <= rate <= r_hi):
+        if rate is not None and ((r_lo is not None and rate < r_lo) or (r_hi is not None and rate > r_hi)):
             add("lender_rate", "Interest rate", False, f"{lname} offers {r_lo}% – {r_hi}%; entered {rate:g}%")
     return out

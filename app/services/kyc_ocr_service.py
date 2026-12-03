@@ -20,6 +20,7 @@ in it – only masked values.
 """
 
 import base64
+from io import BytesIO
 import logging
 import os
 from typing import Any, Dict, Iterable, List, Optional
@@ -50,8 +51,34 @@ NAME_THRESHOLD_OCR = 0.6         # OCR'd name (OCR makes spelling mistakes) vs a
 
 def _data_uri(path: str, ext: str) -> str:
     mime = "image/png" if ext == "png" else "image/jpeg"
-    with open(path, "rb") as f:
-        return f"data:{mime};base64,{base64.b64encode(f.read()).decode()}"
+    with open(path, "rb") as file:
+        content = file.read()
+
+    # Phone photos sometimes store rotation in EXIF, which OCR engines may ignore.
+    # Keep the original upload and render any EXIF rotation into the OCR copy only.
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        return f"data:{mime};base64,{base64.b64encode(content).decode()}"
+
+    try:
+        with Image.open(BytesIO(content)) as image:
+            if image.width * image.height > 40_000_000:
+                raise ValueError("The image is too large to process. Upload a smaller photo of the full document.")
+            if image.getexif().get(274, 1) in range(2, 9):
+                rotated = ImageOps.exif_transpose(image)
+                output = BytesIO()
+                if ext == "png":
+                    rotated.save(output, format="PNG")
+                else:
+                    rotated.convert("RGB").save(output, format="JPEG", quality=95)
+                content = output.getvalue()
+            else:
+                image.load()
+    except (OSError, Image.DecompressionBombError) as exc:
+        raise ValueError("The file could not be decoded as an image. Upload a readable JPG or PNG.") from exc
+
+    return f"data:{mime};base64,{base64.b64encode(content).decode()}"
 
 
 def _holder(value: Optional[str]) -> str:
@@ -154,25 +181,29 @@ def process_document(
         return _summary("skipped", "OCR is used for ID documents only (PAN, Aadhaar, Voter ID, Driving Licence, Passport).",
                         holder=holder, dt=dt)
 
-    settings = db.query(VerificationSetting).filter_by(tenant_id=user.tenant_id).first()
-    if trigger == "upload" and not auto_verify_enabled(settings, dt):
-        return _summary(
-            "skipped",
-            "Auto-verification is off for this document type. Turn it on in Settings → Verification, "
-            "or press “Read & verify”.",
-            holder=holder, dt=dt,
-        )
-
-    if ext not in OCR_IMAGE_EXTS:
-        return _summary("unsupported", "OCR needs a JPG or PNG photo/scan. PDF / Word files must be verified manually.",
-                        holder=holder, dt=dt)
-    if not file_path or not os.path.isfile(file_path):
-        return _summary("failed", "Stored file was not found on the server.", holder=holder, dt=dt)
-
-    ocr_check: Optional[VerificationCheck] = None
     try:
-        # ── 1. OCR ────────────────────────────────────────────────
-        image = _data_uri(file_path, ext)
+        settings = db.query(VerificationSetting).filter_by(tenant_id=user.tenant_id).first()
+        if trigger == "upload" and not auto_verify_enabled(settings, dt):
+            return _persist_outcome(db, user, doc, _summary(
+                "skipped",
+                "Auto-verification was off for this document type when it was uploaded. "
+                "If it is enabled now, select Read & verify for this upload.",
+                holder=holder, dt=dt,
+            ))
+
+        if ext not in OCR_IMAGE_EXTS:
+            return _persist_outcome(db, user, doc, _summary(
+                "unsupported", "OCR needs a JPG or PNG photo or scan. Review this file manually.",
+                holder=holder, dt=dt,
+            ))
+        if not file_path or not os.path.isfile(file_path):
+            return _persist_failure(db, user, doc, dt, holder, "The stored file is missing. Upload it again.")
+
+        try:
+            image = _data_uri(file_path, ext)
+        except ValueError as exc:
+            return _persist_failure(db, user, doc, dt, holder, str(exc))
+
         ocr_check = digiverify_service.run_check(
             db, user, check_type="ocr",
             payload={"doc_type": dt, "front": image},
@@ -201,25 +232,29 @@ def process_document(
     except Exception as e:
         logger.exception("KYC OCR crashed for doc %s: %s", getattr(doc, "id", "?"), e)
         db.rollback()
-        return _persist_failure(db, user, doc, dt, holder, f"Unexpected error: {e}")
+        return _persist_failure(db, user, doc, dt, holder, "The verification check could not finish. Try Read & verify again.")
 
 
 def _persist_failure(db, user, doc, dt, holder, msg) -> Dict[str, Any]:
-    s = _summary("failed", msg, holder=holder, dt=dt)
-    try:  # keep a trace so the UI can show the reason after a reload
+    return _persist_outcome(db, user, doc, _summary("failed", msg, holder=holder, dt=dt))
+
+
+def _persist_outcome(db, user, doc, summary: Dict[str, Any]) -> Dict[str, Any]:
+    # Preflight outcomes are free and must still survive the application panel reload.
+    try:
         db.add(VerificationCheck(
             tenant_id=user.tenant_id, user_id=user.id, check_type="ocr",
-            reference_type="kyc_doc", reference_id=doc.id, input_masked=f"{dt}-image",
-            status="failed", result=s, error_message=msg[:500], cost=0,
-            provider="bharat_verify", completed_at=utc_now(),
+            reference_type="kyc_doc", reference_id=doc.id, input_masked=f"{doc.doc_type}-image",
+            status=summary["status"], result=summary,
+            error_message=summary["message"][:500] if summary["status"] == "failed" else None,
+            cost=0, provider="bharat_verify", completed_at=utc_now(),
         ))
         db.commit()
     except Exception:
         db.rollback()
-    return s
+        logger.exception("Could not save KYC OCR outcome")
+    return summary
 
-
-# ───────────────────────────── evaluation ─────────────────────────────
 
 def _target(loan: LoanApplication, holder: str) -> Dict[str, Any]:
     if holder == "co_applicant":

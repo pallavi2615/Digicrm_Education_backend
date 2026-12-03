@@ -1041,12 +1041,16 @@ class LoanCreate(_LoanInput):
     loan_type: str = Field(..., min_length=2, max_length=50)
     loan_amount: float = Field(..., gt=0)
     tenure_months: int = Field(..., ge=1, le=360)
-    interest_rate: float = Field(..., ge=0, le=50)
+    interest_rate: Optional[float] = Field(None, ge=0, le=50)
     applicant_name: str = Field(..., min_length=2, max_length=200)
     applicant_phone: str
 
     @model_validator(mode="after")
     def _default_requested(self):
+        from app.services.loan_products import normalize_loan_type
+
+        if self.interest_rate is None and (self.lender_id or normalize_loan_type(self.loan_type) != "personal"):
+            raise ValueError("Interest rate is required unless this is a Personal Loan draft without a lender")
         if self.requested_amount is None:
             self.requested_amount = self.loan_amount
         return self

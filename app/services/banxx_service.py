@@ -1,8 +1,15 @@
-from datetime import datetime, timezone
+import asyncio
+import logging
+import os
+import re
+from datetime import datetime, timedelta, timezone
 from fastapi import HTTPException
+from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
+from app.db.database import SessionLocal
 from app.models.fintech import LoanApplication
-from app.models.banxx import BanxxLeadMapping, BanxxLenderOffer
+from app.models.banxx import BanxxLeadMapping, BanxxLender, BanxxLenderOffer
 from app.services.banxx_client import BanxxClient
 from app.services.banxx_crypto import protect_sensitive_value
 
@@ -20,7 +27,7 @@ def _offer_values(item: dict, mapping: BanxxLeadMapping, unmatched: bool = False
         is_unmatched=unmatched, raw_payload=item,
     )
 
-async def submit_personal_loan(db: Session, loan: LoanApplication, tenant_id: int, user_id: int, consent: dict):
+async def submit_personal_loan(db: Session, loan: LoanApplication, tenant_id: int, consent: dict):
     existing = db.query(BanxxLeadMapping).filter_by(tenant_id=tenant_id, loan_id=loan.id).first()
     if existing:
         raise HTTPException(409, "This DigiCRM loan already has a Banxx lead. Refresh its offers instead of submitting again.")
@@ -29,7 +36,7 @@ async def submit_personal_loan(db: Session, loan: LoanApplication, tenant_id: in
     if len(digits) != 10:
         raise HTTPException(422, "Applicant phone must contain a valid 10-digit Indian mobile number")
     pan = (loan.applicant_pan or "").strip().upper()
-    if len(pan) != 10:
+    if not re.fullmatch(r"[A-Z]{5}[0-9]{4}[A-Z]", pan):
         raise HTTPException(422, "A valid applicant PAN is required for Banxx Personal Loan submission")
     if not loan.applicant_dob:
         raise HTTPException(422, "Applicant date of birth is required")
@@ -82,44 +89,112 @@ async def submit_personal_loan(db: Session, loan: LoanApplication, tenant_id: in
     db.add(mapping); db.commit(); db.refresh(mapping)
     # waitForAllOffers=2 means caller should explicitly refresh after the partner's preparation delay.
     if consent.get("wait_for_all_offers", 0) == 1:
-        await sync_personal_loan_offers(db, mapping, client)
+        try:
+            await sync_personal_loan_offers(db, mapping, client)
+        except HTTPException:
+            # The application is already linked. Periodic sync can fetch the offers.
+            db.rollback()
     return mapping
 
+def _discover_lender(db, lender_id, name, logo, now):
+    lender = db.get(BanxxLender, lender_id)
+    if not lender:
+        try:
+            with db.begin_nested():
+                db.add(BanxxLender(provider_lender_id=lender_id, name=name, logo_url=logo, last_seen_at=now))
+            return
+        except IntegrityError:
+            lender = db.get(BanxxLender, lender_id)
+            if not lender:
+                raise
+    if name != "Unknown lender":
+        lender.name = name
+    if logo:
+        lender.logo_url = logo
+    lender.last_seen_at = now
+
+
 async def sync_personal_loan_offers(db: Session, mapping: BanxxLeadMapping, client=None):
+    try:
+        db.query(BanxxLeadMapping.id).filter_by(id=mapping.id).with_for_update(nowait=True).one()
+    except OperationalError as exc:
+        db.rollback()
+        if getattr(exc.orig, "pgcode", None) == "55P03" or getattr(exc.orig, "sqlstate", None) == "55P03":
+            raise HTTPException(409, "Offers are already being refreshed. Try again shortly.") from exc
+        raise
     client = client or BanxxClient()
     response = await client.get_personal_loan_offers(mapping.provider_lead_id)
-    if str(response.get("success", "true")).lower() == "false":
-        raise HTTPException(422, response.get("message", "Banxx could not return offers"))
-    offers = response.get("offers") or []
-    unmatched = response.get("unmatchedOffers") or []
-    for item in offers:
-        if "lenderId" not in item:
-            continue
-        values = _offer_values(item, mapping, False)
-        row = db.query(BanxxLenderOffer).filter_by(mapping_id=mapping.id, provider_lender_id=values["provider_lender_id"]).first()
-        if row:
-            for key, value in values.items():
-                if key not in {"tenant_id", "loan_id", "mapping_id", "provider_lender_id"}:
-                    setattr(row, key, value)
-            row.fetched_at = datetime.now(timezone.utc)
+    if not any(key in response for key in ("offers", "unmatchedOffers")):
+        raise HTTPException(502, "Banxx offer response is incomplete")
+
+    now = datetime.now(timezone.utc)
+    previous = {row.provider_lender_id: row for row in db.query(BanxxLenderOffer).filter_by(mapping_id=mapping.id)}
+    incoming = {}
+    for key, unmatched in (("unmatchedOffers", True), ("offers", False)):
+        for item in response.get(key) or []:
+            if isinstance(item, dict) and str(item.get("lenderId", "")).isdigit():
+                values = _offer_values(item, mapping, unmatched)
+                incoming[values["provider_lender_id"]] = values
+
+    for lender_id in sorted(incoming):
+        values = incoming[lender_id]
+        _discover_lender(db, lender_id, values["lender_name"], values["lender_logo"], now)
+        row = previous.pop(lender_id, None)
+        if row is None:
+            db.add(BanxxLenderOffer(**values, fetched_at=now))
         else:
-            db.add(BanxxLenderOffer(**values))
-    for item in unmatched:
-        if "lenderId" not in item:
-            continue
-        values = _offer_values(item, mapping, True)
-        row = db.query(BanxxLenderOffer).filter_by(mapping_id=mapping.id, provider_lender_id=values["provider_lender_id"]).first()
-        if row:
             for key, value in values.items():
-                if key not in {"tenant_id", "loan_id", "mapping_id", "provider_lender_id"}:
-                    setattr(row, key, value)
-            row.fetched_at = datetime.now(timezone.utc)
-        else:
-            db.add(BanxxLenderOffer(**values))
-    mapping.last_offers_sync_at = datetime.now(timezone.utc)
+                setattr(row, key, value)
+            row.fetched_at = now
+    for row in previous.values():
+        row.is_unmatched = True
+
+    mapping.last_offers_sync_at = now
     mapping.last_error = None
     db.commit()
-    return db.query(BanxxLenderOffer).filter_by(mapping_id=mapping.id).order_by(BanxxLenderOffer.is_unmatched, BanxxLenderOffer.lender_name).all()
+
+
+def sync_recent_banxx_offers():
+    """Poll consented Banxx applications for seven days after submission."""
+    if not os.getenv("BANXX_PARTNER_API_KEY", "").strip():
+        return
+    asyncio.run(_sync_recent_banxx_offers())
+
+
+async def _sync_recent_banxx_offers():
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as db:
+        ids = [
+            row.id for row in db.query(BanxxLeadMapping.id).filter(
+                BanxxLeadMapping.created_at >= now - timedelta(days=7),
+                BanxxLeadMapping.created_at <= now - timedelta(seconds=15),
+                or_(BanxxLeadMapping.last_offers_sync_at.is_(None),
+                    BanxxLeadMapping.last_offers_sync_at <= now - timedelta(minutes=5)),
+            ).order_by(BanxxLeadMapping.last_offers_sync_at.asc().nulls_first(),
+                       BanxxLeadMapping.id).limit(10)
+        ]
+    for mapping_id in ids:
+        with SessionLocal() as db:
+            mapping = db.query(BanxxLeadMapping).filter_by(id=mapping_id).with_for_update(skip_locked=True).first()
+            if not mapping:
+                continue
+            last_sync = mapping.last_offers_sync_at
+            if last_sync and last_sync.replace(tzinfo=timezone.utc) > now - timedelta(minutes=5):
+                continue
+            try:
+                await sync_personal_loan_offers(db, mapping)
+            except HTTPException as exc:
+                if exc.status_code == 409:
+                    continue
+                mapping.last_offers_sync_at = now
+                mapping.last_error = f"Banxx offer synchronization failed (HTTP {exc.status_code})"
+                db.commit()
+                if exc.status_code == 429:
+                    return
+            except Exception:
+                logging.getLogger(__name__).exception("Banxx offer synchronization failed")
+                db.rollback()
+
 
 async def sync_personal_loan_summary(db: Session, mapping: BanxxLeadMapping, client=None):
     client = client or BanxxClient()

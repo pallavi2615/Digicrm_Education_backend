@@ -3,6 +3,7 @@
 #   lead WON → draft loan (docs_pending) → KYC verified + credit check → submit →
 #   under_review → sanction → disburse (commission auto-created)   |  reject / reopen anywhere
 import os
+from math import isfinite
 from datetime import datetime
 from typing import List, Optional
 
@@ -21,14 +22,18 @@ from app.models.fintech import (
     Commission, CreditCheck, KYCDocument, Lender, LoanApplication, LoanStage, LoanStageHistory,
 )
 from app.models.user import User
+from app.models.tenant import Tenant
+from app.routes.fintech_lender_routes import require_lender_admin
 from app.schemas.fintech import (
     BulkStageUpdate, LoanCreate, LoanDisburse, LoanReject, LoanResponse, LoanSanction,
     LoanStageUpdate, LoanSubmit, LoanTransition, LoanUpdate,
 )
 from app.services.kyc_ocr_service import attach_ocr
+from app.models.banxx import PlatformLender, PlatformLenderLink
 from app.services import loan_products
+from app.services.lender_directory import lender_policy, matching_issue, select_lender
 from app.services.fintech_workflow import (
-    ALLOWED_TRANSITIONS, assert_transition, calc_emi, create_draft_from_lead, lead_is_won,
+    ALLOWED_TRANSITIONS, assert_transition, calc_emi, create_draft_from_lead, eligibility_blockers, lead_is_won,
     sync_loan_from_lead, tenant_criteria_overrides,
     new_application_number, record_history, resolve_payout_pct, submission_readiness,
     upsert_commission, utc_now,
@@ -62,9 +67,22 @@ def _apply_update(db: Session, user: User, loan: LoanApplication, payload: LoanU
         raise HTTPException(409, "Disbursed loan cannot be edited")
     data = payload.model_dump(exclude_unset=True)
     custom = data.pop("custom_fields", None)
+    allows_unpriced_draft = (
+        loan.stage == LoanStage.DOCS_PENDING
+        and loan_products.normalize_loan_type(data.get("loan_type") or loan.loan_type) == "personal"
+        and not data.get("lender_id", loan.lender_id)
+    )
     for k in NON_NULLABLE_ON_UPDATE:
+        if k == "interest_rate" and allows_unpriced_draft:
+            continue
         if k in data and data[k] is None:
             data.pop(k)
+    if data.get("lender_id"):
+        data["lender_id"] = select_lender(
+            db, user.tenant_id, data["lender_id"],
+            data.get("loan_type", loan.loan_type), data.get("loan_amount", loan.loan_amount),
+            data.get("tenure_months", loan.tenure_months),
+        )
     validate_refs(db, user, data)
     for k, v in data.items():
         setattr(loan, k, v)
@@ -79,9 +97,9 @@ def _apply_update(db: Session, user: User, loan: LoanApplication, payload: LoanU
 
 def _set_processing_fee(db: Session, loan: LoanApplication) -> None:
     """Processing fee = lender's fee % x loan amount (indicative, shown to the applicant)."""
-    lender = _lender_of(db, loan)
-    if lender and lender.processing_fee_pct and loan.loan_amount:
-        loan.processing_fee = round(loan.loan_amount * lender.processing_fee_pct / 100, 2)
+    lender = lender_policy(db, loan.tenant_id, loan.lender_id)
+    fee_pct = lender.processing_fee_pct if lender else None
+    loan.processing_fee = round(loan.loan_amount * float(fee_pct) / 100, 2) if fee_pct is not None and loan.loan_amount else None
 
 
 # ── stage actions (shared by dedicated endpoints, /stage and bulk) ──
@@ -98,8 +116,15 @@ def _do_submit(db, loan, user, p: LoanSubmit):
     _move(db, loan, LoanStage.SUBMITTED_TO_BANK, user, p.remarks)
 
 
+def _assert_eligible(db, loan):
+    blockers = eligibility_blockers(db, loan)
+    if blockers:
+        raise HTTPException(409, {"message": "Loan eligibility requirements are incomplete or unmet", "blockers": blockers})
+
+
 def _do_review(db, loan, user, remarks=None, bank_ref=None):
     assert_transition(loan.stage, LoanStage.UNDER_REVIEW)
+    _assert_eligible(db, loan)
     if bank_ref:
         loan.bank_reference_number = bank_ref
     _move(db, loan, LoanStage.UNDER_REVIEW, user, remarks)
@@ -107,6 +132,7 @@ def _do_review(db, loan, user, remarks=None, bank_ref=None):
 
 def _do_sanction(db, loan, user, p: LoanSanction):
     assert_transition(loan.stage, LoanStage.SANCTIONED)
+    _assert_eligible(db, loan)
     loan.approved_amount = p.approved_amount
     loan.approved_tenure_months = p.approved_tenure_months or loan.tenure_months
     loan.approved_interest_rate = (
@@ -128,6 +154,7 @@ def _do_sanction(db, loan, user, p: LoanSanction):
 
 def _do_disburse(db, loan, user, p: LoanDisburse):
     assert_transition(loan.stage, LoanStage.DISBURSED)
+    _assert_eligible(db, loan)
     if loan.approved_amount and p.disbursed_amount > loan.approved_amount * 1.0001:
         raise HTTPException(400, "disbursed_amount cannot exceed the sanctioned amount")
     loan.disbursed_amount = p.disbursed_amount
@@ -225,6 +252,9 @@ def list_loans(
 def create_loan(payload: LoanCreate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     check_feature_access(db, user, "loans", "create")
     data = payload.model_dump(exclude_none=True)
+    if data.get("lender_id"):
+        data["lender_id"] = select_lender(db, user.tenant_id, data["lender_id"], data.get("loan_type"),
+                                          data.get("loan_amount"), data.get("tenure_months"))
     validate_refs(db, user, data)
     loan = LoanApplication(
         tenant_id=user.tenant_id, application_number=new_application_number(), agent_id=user.id,
@@ -269,7 +299,7 @@ def create_loan_from_lead(
 def sync_from_lead(loan_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     """Pull the lead's qualification answers (loan type, DOB, PAN, employment, income ...) into the EMPTY fields of this application."""
     check_feature_access(db, user, "loans", "edit")
-    loan = get_tenant_loan_or_404(db, loan_id, user)
+    loan = get_tenant_loan_or_404(db, loan_id, user, for_update=True)
     if not loan.lead_id:
         raise HTTPException(400, "This application was not created from a lead")
     lead = get_tenant_lead_or_404(db, loan.lead_id, user.tenant_id)
@@ -291,7 +321,7 @@ def get_loan(loan_id: int, db: Session = Depends(get_db), user: User = Depends(g
 def update_loan(loan_id: int, payload: LoanUpdate, db: Session = Depends(get_db),
                 user: User = Depends(get_current_user)):
     check_feature_access(db, user, "loans", "edit")
-    loan = get_tenant_loan_or_404(db, loan_id, user)
+    loan = get_tenant_loan_or_404(db, loan_id, user, for_update=True)
     _apply_update(db, user, loan, payload)
     db.commit()
     db.refresh(loan)
@@ -301,7 +331,7 @@ def update_loan(loan_id: int, payload: LoanUpdate, db: Session = Depends(get_db)
 @router.delete("/loans/{loan_id}")
 def delete_loan(loan_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     check_feature_access(db, user, "loans", "delete")
-    loan = get_tenant_loan_or_404(db, loan_id, user)
+    loan = get_tenant_loan_or_404(db, loan_id, user, for_update=True)
     if loan.stage in (LoanStage.DISBURSED, LoanStage.SANCTIONED):
         raise HTTPException(400, "Cannot delete a sanctioned/disbursed loan. Reject it instead.")
     db.delete(loan)
@@ -314,7 +344,7 @@ def delete_loan(loan_id: int, db: Session = Depends(get_db), user: User = Depend
 def submit_to_bank(loan_id: int, payload: LoanSubmit, db: Session = Depends(get_db),
                    user: User = Depends(get_current_user)):
     check_feature_access(db, user, "loans", "submit")
-    loan = get_tenant_loan_or_404(db, loan_id, user)
+    loan = get_tenant_loan_or_404(db, loan_id, user, for_update=True)
     _do_submit(db, loan, user, payload)
     db.commit(); db.refresh(loan)
     return loan
@@ -324,7 +354,7 @@ def submit_to_bank(loan_id: int, payload: LoanSubmit, db: Session = Depends(get_
 def mark_under_review(loan_id: int, payload: LoanTransition, db: Session = Depends(get_db),
                       user: User = Depends(get_current_user)):
     check_feature_access(db, user, "loans", "update_stage")
-    loan = get_tenant_loan_or_404(db, loan_id, user)
+    loan = get_tenant_loan_or_404(db, loan_id, user, for_update=True)
     _do_review(db, loan, user, payload.remarks, payload.bank_reference_number)
     db.commit(); db.refresh(loan)
     return loan
@@ -334,7 +364,7 @@ def mark_under_review(loan_id: int, payload: LoanTransition, db: Session = Depen
 def mark_sanctioned(loan_id: int, payload: LoanSanction, db: Session = Depends(get_db),
                     user: User = Depends(get_current_user)):
     check_feature_access(db, user, "loans", "sanction")
-    loan = get_tenant_loan_or_404(db, loan_id, user)
+    loan = get_tenant_loan_or_404(db, loan_id, user, for_update=True)
     _do_sanction(db, loan, user, payload)
     db.commit(); db.refresh(loan)
     return loan
@@ -344,7 +374,7 @@ def mark_sanctioned(loan_id: int, payload: LoanSanction, db: Session = Depends(g
 def mark_disbursed(loan_id: int, payload: LoanDisburse, db: Session = Depends(get_db),
                    user: User = Depends(get_current_user)):
     check_feature_access(db, user, "loans", "disburse")
-    loan = get_tenant_loan_or_404(db, loan_id, user)
+    loan = get_tenant_loan_or_404(db, loan_id, user, for_update=True)
     _do_disburse(db, loan, user, payload)
     db.commit(); db.refresh(loan)
     return loan
@@ -354,7 +384,7 @@ def mark_disbursed(loan_id: int, payload: LoanDisburse, db: Session = Depends(ge
 def reject_loan(loan_id: int, payload: LoanReject, db: Session = Depends(get_db),
                 user: User = Depends(get_current_user)):
     check_feature_access(db, user, "loans", "reject")
-    loan = get_tenant_loan_or_404(db, loan_id, user)
+    loan = get_tenant_loan_or_404(db, loan_id, user, for_update=True)
     _do_reject(db, loan, user, payload.reason)
     db.commit(); db.refresh(loan)
     return loan
@@ -365,7 +395,7 @@ def reopen_loan(loan_id: int, payload: LoanTransition, db: Session = Depends(get
                 user: User = Depends(get_current_user)):
     """rejected → docs_pending, or submitted/under_review → docs_pending (bank raised a query)."""
     check_feature_access(db, user, "loans", "reopen")
-    loan = get_tenant_loan_or_404(db, loan_id, user)
+    loan = get_tenant_loan_or_404(db, loan_id, user, for_update=True)
     _do_back_to_docs(db, loan, user, payload.remarks)
     db.commit(); db.refresh(loan)
     return loan
@@ -376,7 +406,7 @@ def update_loan_stage(loan_id: int, payload: LoanStageUpdate, db: Session = Depe
                       user: User = Depends(get_current_user)):
     """Generic move (kanban drag-drop). Same guards as the dedicated endpoints."""
     check_feature_access(db, user, "loans", "update_stage")
-    loan = get_tenant_loan_or_404(db, loan_id, user)
+    loan = get_tenant_loan_or_404(db, loan_id, user, for_update=True)
     _apply_stage(db, loan, user, payload)
     db.commit(); db.refresh(loan)
     return loan
@@ -389,7 +419,8 @@ def bulk_update_loan_stage(payload: BulkStageUpdate, db: Session = Depends(get_d
     if payload.stage in (LoanStage.SANCTIONED, LoanStage.DISBURSED):
         raise HTTPException(400, "Sanction/disburse need per-loan amounts; use the dedicated endpoints")
     loans = scope_loans(db.query(LoanApplication).filter(
-        LoanApplication.id.in_(payload.loan_ids), LoanApplication.tenant_id == user.tenant_id), user).all()
+        LoanApplication.id.in_(payload.loan_ids), LoanApplication.tenant_id == user.tenant_id), user
+    ).order_by(LoanApplication.id).with_for_update().all()
 
     updated, failed = [], []
     found = {l.id for l in loans}
@@ -460,52 +491,40 @@ def loan_history(loan_id: int, db: Session = Depends(get_db), user: User = Depen
              "changed_by": r.changed_by, "remarks": r.remarks, "created_at": r.created_at} for r in rows]
 
 
-def _lender_offers(lender: Lender, loan_type: Optional[str]) -> bool:
-    return loan_products.lender_offers(lender, loan_type)
-
-
 def _eligible_lenders(db: Session, tenant_id: int, loan_type: Optional[str], amount: Optional[float],
                       tenure: Optional[int], include_excluded: bool = False) -> list:
     """Active lenders for product + ticket size + tenure, best payout first. Each row carries the
     interest range / fee / TAT the agent needs, and `suggested_rate` to pre-fill the form."""
+    if not loan_type:
+        return []
     key = loan_products.normalize_loan_type(loan_type)
     prod = loan_products.PRODUCTS.get(key) if key else None
     amt = amount or 0
     out = []
-    for l in db.query(Lender).filter(Lender.tenant_id == tenant_id, Lender.is_active == True).all():  # noqa: E712
-        reason = None
-        if not _lender_offers(l, loan_type):
-            reason = f"Does not offer {loan_products.canonical_label(loan_type)}"
-        elif amt and l.min_ticket_size and amt < l.min_ticket_size:
-            reason = f"Minimum loan amount is {inr_plain(l.min_ticket_size)}"
-        elif amt and l.max_ticket_size and amt > l.max_ticket_size:
-            reason = f"Maximum loan amount is {inr_plain(l.max_ticket_size)}"
-        elif tenure and l.min_tenure_months and tenure < l.min_tenure_months:
-            reason = f"Minimum tenure is {l.min_tenure_months} months"
-        elif tenure and l.max_tenure_months and tenure > l.max_tenure_months:
-            reason = f"Maximum tenure is {l.max_tenure_months} months"
+    links = db.query(PlatformLenderLink).filter_by(tenant_id=tenant_id).all()
+    linked_ids = {link.lender_id for link in links}
+    platform_ids = {link.platform_lender_id: link.lender_id for link in links}
+    candidates = [(row.id, row) for row in db.query(Lender).filter_by(tenant_id=tenant_id, is_active=True)
+                  if row.id not in linked_ids]
+    candidates.extend((platform_ids.get(row.id, -row.id), row)
+                      for row in db.query(PlatformLender).filter_by(is_active=True))
+    for lender_id, l in candidates:
+        reason = matching_issue(l, loan_type, amount, tenure)
         if reason and not include_excluded:
             continue
         out.append({
-            "id": l.id, "name": l.name, "short_code": l.short_code, "bank_type": l.bank_type, "logo_url": l.logo_url,
+            "id": lender_id, "name": l.name, "short_code": l.short_code, "bank_type": l.bank_type, "logo_url": l.logo_url,
             "eligible": reason is None, "reason": reason,
-            "payout_percentage": resolve_payout_pct(l, amt),
+            "payout_percentage": resolve_payout_pct(l, amt) if isinstance(l, Lender) else float(l.payout_percentage),
             "interest_rate_min": l.interest_rate_min, "interest_rate_max": l.interest_rate_max,
             "suggested_rate": l.interest_rate_min if l.interest_rate_min is not None else (prod["rate"]["min"] if prod else None),
             "processing_fee_pct": l.processing_fee_pct,
             "min_ticket_size": l.min_ticket_size, "max_ticket_size": l.max_ticket_size,
             "min_tenure_months": l.min_tenure_months, "max_tenure_months": l.max_tenure_months,
-            "expected_sanction_days": l.expected_sanction_days,
-            "expected_disbursement_days": l.expected_disbursement_days,
+            "expected_sanction_days": getattr(l, "expected_sanction_days", None),
+            "expected_disbursement_days": getattr(l, "expected_disbursement_days", None),
         })
     return sorted(out, key=lambda x: (not x["eligible"], -x["payout_percentage"]))
-
-
-def inr_plain(n: float) -> str:
-    n = float(n)
-    if n >= 1e7: return f"₹{n / 1e7:g} Cr"
-    if n >= 1e5: return f"₹{n / 1e5:g} L"
-    return f"₹{n:,.0f}"
 
 
 @router.get("/loans/{loan_id}/eligible-lenders")
@@ -522,6 +541,59 @@ def list_loan_products(db: Session = Depends(get_db), user: User = Depends(get_c
     """Every loan type with its form fields, document rules and amount / tenure / rate limits."""
     check_module_access(db, user, "loans")
     return loan_products.all_public_products()
+
+
+def _criteria_settings(key, overrides):
+    product = loan_products.PRODUCTS[key]
+    defaults = {
+        "min_amount": product["amount"]["min"], "max_amount": product["amount"]["max"],
+        "min_tenure": product["tenure"]["min"], "max_tenure": product["tenure"]["max"],
+        **{k: v for k, v in product["criteria"].items() if isinstance(v, (int, float))},
+    }
+    if product["criteria"].get("ltv_slabs"):
+        defaults["max_ltv"] = None
+    return {"defaults": defaults, "overrides": {k: overrides[k] for k in defaults if k in overrides}}
+
+
+@router.get("/loan-products/{key}/criteria-settings")
+def get_criteria_settings(key: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_lender_admin(user)
+    check_module_access(db, user, "loans")
+    if key not in loan_products.PRODUCTS:
+        raise HTTPException(404, "Unknown loan type")
+    return _criteria_settings(key, tenant_criteria_overrides(db, user.tenant_id, key) or {})
+
+
+@router.put("/loan-products/{key}/criteria-settings")
+def update_criteria_settings(key: str, overrides: dict = Body(...),
+                             db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_lender_admin(user)
+    check_module_access(db, user, "loans")
+    if key not in loan_products.PRODUCTS:
+        raise HTTPException(404, "Unknown loan type")
+    defaults = _criteria_settings(key, {})["defaults"]
+    limits = {
+        "min_tenure": (1, 360), "max_tenure": (1, 360), "min_cibil": (300, 900),
+        "max_foir": (1, 100), "max_ltv": (1, 100), "min_age": (1, 120),
+        "max_age": (1, 120), "max_age_at_maturity": (1, 120),
+    }
+    for name, value in overrides.items():
+        lo, hi = limits.get(name, (0, 1e12))
+        if (name not in defaults or type(value) not in (float, int) or not lo <= value <= hi
+                or not isfinite(value) or (name.endswith("tenure") and int(value) != value)):
+            raise HTTPException(422, f"Invalid value for {name.replace('_', ' ')}")
+    effective = {**defaults, **overrides}
+    for field in ("amount", "tenure", "age"):
+        if f"min_{field}" in effective and effective[f"min_{field}"] > effective[f"max_{field}"]:
+            raise HTTPException(422, f"Minimum {field} must be at most the maximum")
+
+    tenant = db.query(Tenant).filter_by(id=user.tenant_id).with_for_update().one()
+    config = dict(tenant.launch_config or {})
+    criteria = dict(config.get("loan_criteria") or {})
+    other_rules = {k: v for k, v in (criteria.get(key) or {}).items() if k not in defaults}
+    tenant.launch_config = {**config, "loan_criteria": {**criteria, key: {**other_rules, **overrides}}}
+    db.commit()
+    return _criteria_settings(key, overrides)
 
 
 @router.get("/loan-products/lenders")
@@ -544,16 +616,12 @@ def check_loan_criteria(key: str, values: dict = Body(default={}),
     if not k:
         raise HTTPException(404, "Unknown loan type")
     vals = dict(values or {})
-    if not vals.get("emi_amount"):
-        vals["emi_amount"] = loan_products.emi_amount(
-            loan_products._num(vals.get("loan_amount")), loan_products._num(vals.get("interest_rate")),
-            loan_products._num(vals.get("tenure_months")))
     lender = None
     if vals.get("lender_id"):
-        lender = db.query(Lender).filter(Lender.id == int(vals["lender_id"]), Lender.tenant_id == user.tenant_id).first()
+        lender = lender_policy(db, user.tenant_id, int(vals["lender_id"]))
     rules = loan_products.evaluate_criteria(k, loan_products.getter_for_values(vals), lender=lender,
                                             overrides=tenant_criteria_overrides(db, user.tenant_id, k))
-    failed = [r for r in rules if r["ok"] is False]
+    failed = [r for r in rules if r["ok"] is not True]
     return {"rules": rules, "passed": not failed, "failed": len(failed)}
 
 

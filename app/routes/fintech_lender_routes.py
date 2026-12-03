@@ -6,15 +6,30 @@ from sqlalchemy import desc, func, or_
 from sqlalchemy.orm import Session
 
 from app.routes.fintech_common_routes import (
-    check_feature_access, check_module_access, get_tenant_lender_or_404,
+    check_module_access, get_tenant_lender_or_404,
 )
 from app.core.deps import get_current_user
+from app.core.constants import ADMIN_ROLE, SUPER_ADMIN_ROLE
+from app.models.banxx import PlatformLenderLink
 from app.db.database import get_db
 from app.models.fintech import Commission, Lender, LoanApplication, LoanStage
 from app.models.user import User
 from app.schemas.fintech import LenderCreate, LenderResponse, LenderUpdate
 
 router = APIRouter()
+
+
+def require_lender_admin(user: User):
+    if user.role not in {ADMIN_ROLE, SUPER_ADMIN_ROLE}:
+        raise HTTPException(403, "Only an administrator can manage manual lenders")
+
+
+def _manual_lender(db: Session, lender_id: int, user: User):
+    require_lender_admin(user)
+    lender = get_tenant_lender_or_404(db, lender_id, user.tenant_id)
+    if db.query(PlatformLenderLink).filter_by(lender_id=lender_id).first():
+        raise HTTPException(403, "Manage this shared lender in the platform directory")
+    return lender
 
 
 def _dup_short_code(db: Session, tenant_id: int, code: str, exclude_id: Optional[int] = None) -> bool:
@@ -30,6 +45,7 @@ def list_lenders(
     bank_type: Optional[str] = Query(None),
     product: Optional[str] = Query(None, description="filter by supported product, e.g. home_loan"),
     is_active: Optional[bool] = Query(True),
+    include_shared: bool = Query(True),
     skip: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=500),
     db: Session = Depends(get_db),
@@ -41,6 +57,8 @@ def list_lenders(
         q = q.filter(Lender.is_active == is_active)
     if bank_type:
         q = q.filter(Lender.bank_type == bank_type)
+    if not include_shared:
+        q = q.filter(~Lender.id.in_(db.query(PlatformLenderLink.lender_id)))
     if search:
         like = f"%{search}%"
         q = q.filter(or_(Lender.name.ilike(like), Lender.short_code.ilike(like)))
@@ -61,7 +79,7 @@ def get_lender(lender_id: int, db: Session = Depends(get_db), user: User = Depen
 
 @router.post("/lenders", response_model=LenderResponse, status_code=201)
 def create_lender(payload: LenderCreate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    check_feature_access(db, user, "lenders", "create")
+    require_lender_admin(user)
     if payload.short_code and _dup_short_code(db, user.tenant_id, payload.short_code):
         raise HTTPException(400, f"Lender with short_code '{payload.short_code}' already exists")
     lender = Lender(tenant_id=user.tenant_id, **payload.model_dump(exclude_none=True))
@@ -75,8 +93,7 @@ def create_lender(payload: LenderCreate, db: Session = Depends(get_db), user: Us
 def update_lender(lender_id: int, payload: LenderUpdate, db: Session = Depends(get_db),
                   user: User = Depends(get_current_user)):
     """Partial update – send only what changed (e.g. just payout_percentage)."""
-    check_feature_access(db, user, "lenders", "edit")
-    lender = get_tenant_lender_or_404(db, lender_id, user.tenant_id)
+    lender = _manual_lender(db, lender_id, user)
     data = payload.model_dump(exclude_unset=True)
     for required in ("name", "payout_percentage"):
         if required in data and data[required] is None:
@@ -93,8 +110,7 @@ def update_lender(lender_id: int, payload: LenderUpdate, db: Session = Depends(g
 
 @router.patch("/lenders/{lender_id}/toggle-active", response_model=LenderResponse)
 def toggle_lender(lender_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    check_feature_access(db, user, "lenders", "edit")
-    lender = get_tenant_lender_or_404(db, lender_id, user.tenant_id)
+    lender = _manual_lender(db, lender_id, user)
     lender.is_active = not lender.is_active
     db.commit()
     db.refresh(lender)
@@ -104,8 +120,7 @@ def toggle_lender(lender_id: int, db: Session = Depends(get_db), user: User = De
 @router.delete("/lenders/{lender_id}")
 def delete_lender(lender_id: int, hard: bool = Query(False), db: Session = Depends(get_db),
                   user: User = Depends(get_current_user)):
-    check_feature_access(db, user, "lenders", "delete")
-    lender = get_tenant_lender_or_404(db, lender_id, user.tenant_id)
+    lender = _manual_lender(db, lender_id, user)
     if hard:
         linked = db.query(LoanApplication).filter(LoanApplication.lender_id == lender_id).count()
         if linked:

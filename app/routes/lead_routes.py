@@ -1227,7 +1227,8 @@ def _trigger_loan_from_won_lead(db: Session, lead: Lead, user: User) -> Optional
         return existing
     
     try:
-        new_loan = create_draft_from_lead(db, lead, user.id)
+        with db.begin_nested():
+            new_loan = create_draft_from_lead(db, lead, user.id)
         logger.info(f"✅ Auto-created Loan {new_loan.application_number} from Won Lead {lead.id}")
         
         # ⭐ Optional: Notification
