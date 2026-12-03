@@ -11,6 +11,7 @@ class LeadCreate(BaseModel):
     phone: Optional[str] = None
     company: Optional[str] = None
     company_name: Optional[str] = None
+    contact_name: Optional[str] = None 
     designation: Optional[str] = None
     website: Optional[str] = None
     industry: Optional[str] = None
