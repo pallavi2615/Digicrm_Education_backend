@@ -58,6 +58,13 @@ from .system_setting import SystemSettings
 from app.models.lead_schedule import LeadSchedule
 from app.models.tenant_feature import TenantFeature 
 from app.models.launch_config import LaunchConfiguration
+from app.models.student import StudentProfile
+from app.models.student_form import (
+    StudentFormVersion,
+    StudentFormSection,
+    StudentFormField,
+    StudentFormSubmission,
+)
 
 
 __all__ = [
@@ -141,4 +148,10 @@ __all__ = [
     "VerificationCheck",
     "SystemSettings",
     "LaunchConfiguration",
+    "StudentProfile",
+    "StudentFormVersion",
+    "StudentFormSection",
+    "StudentFormField",
+    "StudentFormSubmission",
+
 ]
