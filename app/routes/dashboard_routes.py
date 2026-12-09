@@ -527,7 +527,7 @@ from app.routes.fintech_common_routes import scope_loans
 from sqlalchemy import func
 from app.models.task import Task
 from app.models.tenant import Tenant
-from app.models.industry import Industry
+from app.models.education import EduBatch, EduBranch, EduCourse
 from app.models.it_project import ITProject
 from app.models.it_ticket import ITTicket
 from dateutil.relativedelta import relativedelta
@@ -602,39 +602,83 @@ INDUSTRY_SLUG_MAP = {
 }
 
 
-def _resolve_industry_key(
-    user: User,
-    db: Session,
-    requested: Optional[str] = None,
-) -> Optional[str]:
-    """
-    Resolve industry key for the current user.
+def _normalize_industry_key(value: Optional[str]) -> Optional[str]:
+    name = (value or "").strip().lower()
+    key = "".join(character for character in name if character.isalnum())
+    aliases = {
+        "fintechdsa": "fintech",
+        "financialservices": "fintech",
+        "financialservicesfintech": "fintech",
+        "highereducation": "education",
+        "edtech": "education",
+        "edutech": "education",
+        "coaching": "education",
+        "itservices": "it",
+    }
+    return aliases.get(key) or INDUSTRY_SLUG_MAP.get(name) or key or None
 
-    - SuperAdmin: `requested` param (from frontend switcher) use karo.
-    - Tenant user: apni industry DB (Tenant.industry_id → Industry.name) se nikalo.
-    """
+
+def _tenant_industry_key(tenant: Tenant) -> Optional[str]:
+    return _normalize_industry_key(tenant.industry or tenant.industry_template)
+
+
+def _resolve_industry_key(user: User, db: Session, requested: Optional[str] = None) -> Optional[str]:
     if user.role == SA_CONST:
-        if not requested:
-            return None
-        return requested.lower().replace(" ", "").replace("-", "").replace("_", "")
+        return _normalize_industry_key(requested)
+    tenant = db.get(Tenant, user.tenant_id) if user.tenant_id else None
+    return _tenant_industry_key(tenant) if tenant else None
 
-    # Tenant user → DB se resolve
-    if not user.tenant_id:
-        return None
 
-    tenant = db.query(Tenant).filter(Tenant.id == user.tenant_id).first()
-    if not tenant or not tenant.industry_id:
-        return None
+@router.get("/workspace")
+def get_dashboard_workspace(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    tenant = db.get(Tenant, user.tenant_id) if user.tenant_id else None
+    if tenant is None:
+        if user.role != SA_CONST or user.tenant_id:
+            raise HTTPException(404, "Workspace not found")
+        return {"tenant_id": None, "industry": "platform", "launched": True}
+    return {
+        "tenant_id": tenant.id,
+        "industry": _tenant_industry_key(tenant),
+        "launched": bool(tenant.is_onboarded),
+    }
 
-    industry = db.query(Industry).filter(Industry.id == tenant.industry_id).first()
-    if not industry:
-        return None
 
-    name = (industry.name or "").lower().strip()
-    return INDUSTRY_SLUG_MAP.get(
-        name,
-        name.replace(" ", "").replace("-", "").replace("_", ""),
+@router.get("/industry/education")
+def get_education_industry_dashboard(
+    days: int = Query(30, ge=1, le=365),
+    user: User = Depends(require_feature_permission("dashboard", "view")),
+    db: Session = Depends(get_db),
+):
+    tenant = db.get(Tenant, user.tenant_id) if user.tenant_id else None
+    if tenant is None or not tenant.is_onboarded or _tenant_industry_key(tenant) != "education":
+        raise HTTPException(403, "A launched Education workspace is required")
+
+    cutoff = datetime.utcnow() - timedelta(days=days)
+    # CRM enquiries are leads. Programme and batch figures describe the current setup.
+    enquiries = _scope_leads(db.query(Lead), user, db).filter(
+        Lead.tenant_id == tenant.id, Lead.created_at >= cutoff,
     )
+    pipeline = (
+        enquiries.with_entities(Lead.status, func.count(Lead.id))
+        .group_by(Lead.status).order_by(Lead.status).all()
+    )
+    active_batches = db.query(EduBatch).filter(
+        EduBatch.tenant_id == tenant.id, EduBatch.is_active.is_(True),
+    )
+    return {
+        "enquiries": sum(count for _, count in pipeline),
+        "active_courses": db.query(EduCourse).filter(
+            EduCourse.tenant_id == tenant.id, EduCourse.is_active.is_(True),
+        ).count(),
+        "active_branches": db.query(EduBranch).filter(
+            EduBranch.tenant_id == tenant.id, EduBranch.is_active.is_(True),
+        ).count(),
+        "active_batches": active_batches.count(),
+        "pipeline": [{"stage": stage or "unspecified", "count": count} for stage, count in pipeline],
+    }
 
 
 # ════════════════════════════════════════════════════════════
@@ -1220,6 +1264,21 @@ def get_realestate_industry_dashboard(
 # ════════════════════════════════════════════════════════════
 # GENERIC INDUSTRY DISPATCHER (future-proof)
 # ════════════════════════════════════════════════════════════
+@router.get("/industry/fintech")
+def get_fintech_industry_dashboard(
+    days: int = Query(30, ge=1, le=365),
+    loan_type: Optional[str] = Query(None),
+    user: User = Depends(require_feature_permission("dashboard", "view")),
+    db: Session = Depends(get_db),
+):
+    tenant = db.get(Tenant, user.tenant_id) if user.tenant_id else None
+    if tenant is None or not tenant.is_onboarded or _tenant_industry_key(tenant) != "fintech":
+        raise HTTPException(403, "A launched Fintech workspace is required")
+    return get_dashboard_stats(
+        metric="loans", days=days, loan_type=loan_type, user=user, db=db,
+    )
+
+
 @router.get("/industry/{industry_key}")
 def get_industry_dashboard(
     industry_key: str,

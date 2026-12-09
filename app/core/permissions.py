@@ -227,3 +227,107 @@ def require_report_admin():
 def require_export_permission(fmt: str):
     """Checks per-format export permission (csv/xlsx/pdf)."""
     return require_feature_permission("report_exports", fmt)
+
+
+# ════════════════════════════════════════════════════════════════════
+# 3. DB-BACKED PERMISSIONS (roles table) — used by the Student modules
+# ════════════════════════════════════════════════════════════════════
+# The FEATURE_MATRIX above is a fixed, in-code table. The helpers below instead read
+# the permission list stored on the user's row in the `roles` table
+# (e.g. ["students.read", "student_forms.manage"] or ["*"]), so custom roles work too.
+
+import json
+from typing import Optional
+
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+
+from app.db.database import get_db
+from app.models.role import Role
+
+# A user who manages the form can also open it and register students, so an admin is not locked
+# out just because the role has no explicit students.* permission.
+STUDENT_CREATE_PERMS = ("students.create", "student_forms.manage")
+STUDENT_READ_PERMS = ("students.read", "students.create", "student_forms.manage")
+STUDENT_UPDATE_PERMS = ("students.update", "students.create", "student_forms.manage")
+STUDENT_SUBMIT_PERMS = ("students.submit", "students.create", "student_forms.manage")
+
+# Role names that pass the student-management checks even if the roles table has no row /
+# permissions for them (what the old hard-coded check in the /student router allowed).
+LEGACY_ADMIN_ROLE_NAMES = {"super_admin", "superadmin", "admin", "tenant_admin"}
+
+
+def _norm_role_name(name: Optional[str]) -> str:
+    return (name or "").strip().lower().replace("-", "_").replace(" ", "_")
+
+
+def has_permission(role_permissions, required: str) -> bool:
+    """True if a stored permission list grants `required` ("*", exact match, or "module.*")."""
+    if isinstance(role_permissions, str):
+        try:
+            role_permissions = json.loads(role_permissions)
+        except (ValueError, TypeError):
+            return False
+    if isinstance(role_permissions, dict):  # {"students.read": true, ...}
+        role_permissions = [k for k, v in role_permissions.items() if v]
+    if not isinstance(role_permissions, list):
+        return False
+    required = required.replace(":", ".")
+    for permission in role_permissions:
+        if not isinstance(permission, str):
+            continue
+        permission = permission.replace(":", ".")
+        if permission == "*" or permission == required:
+            return True
+        if permission.endswith(".*") and required.startswith(permission[:-1]):
+            return True
+    return False
+
+
+def get_user_role(user: User, db: Session):
+    """The roles-table row for user.role. Case/space-insensitive ("Admin" finds "admin")."""
+    name = (user.role or "").strip().lower()
+    if not name:
+        return None
+    return db.query(Role).filter(func.lower(func.trim(Role.name)) == name).first()
+
+
+def is_global_admin(user: User, db: Session) -> bool:
+    if _norm_role_name(user.role) in {"super_admin", "superadmin"}:
+        return True
+    role = get_user_role(user, db)
+    if not role:
+        return False
+    return _norm_role_name(role.name) in {"super_admin", "superadmin"} or has_permission(role.permissions, "*")
+
+
+def require_any_permission(*required: str, allow_admin_roles: bool = False):
+    """Allow the request when the user's role has at least one of `required`.
+
+    Global admins always pass. With allow_admin_roles=True the legacy admin role names
+    (admin / tenant_admin) also pass even when their roles row lacks the permission.
+    Example: Depends(require_any_permission(*STUDENT_READ_PERMS))
+    """
+    def checker(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> User:
+        if is_global_admin(user, db):
+            return user
+        if allow_admin_roles and _norm_role_name(user.role) in LEGACY_ADMIN_ROLE_NAMES:
+            return user
+        role = get_user_role(user, db)
+        if not role:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Role not found for user role: {user.role!r}",
+            )
+        if any(has_permission(role.permissions, r) for r in required):
+            return user
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Permission required: {required[0]}",
+        )
+    return checker
+
+
+def require_permission(required: str, allow_admin_roles: bool = False):
+    """Single-permission shortcut. Example: Depends(require_permission("student_forms.manage"))"""
+    return require_any_permission(required, allow_admin_roles=allow_admin_roles)

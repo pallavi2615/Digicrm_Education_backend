@@ -100,6 +100,9 @@ from app.routes import banxx_lenders_routes
 from app.services.banxx_service import sync_recent_banxx_offers
 
 from app.routes import student_form_routes
+from app.routes.student_management_routes import router as student_management_router
+from app.models import student_management, student_mgmt_ext
+
 
 
 logger = logging.getLogger(__name__)
@@ -201,10 +204,14 @@ app.include_router(b2c_integration_routes.router, prefix=settings.API_V1_PREFIX)
 app.include_router(lead_qualification_routes.router, prefix=settings.API_V1_PREFIX)
 
 
+
+
 app.include_router(
     student_form_routes.router,
     prefix=settings.API_V1_PREFIX,
 )
+app.include_router(student_management_router, prefix="/api/v1")
+
 
 # Public webhook (no /api/v1 prefix)
 app.include_router(webhook_routes.router)                    

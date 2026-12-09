@@ -1,3 +1,4 @@
+import json
 import secrets
 from datetime import date, datetime, timezone
 from typing import Optional, List
@@ -5,6 +6,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field as PydanticField
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -57,7 +59,16 @@ DEFAULT_FIELDS = [
 ]
 
 CORE_FIELD_KEYS = {"full_name", "email", "phone"}
+CORE_FIELD_DB_TYPES = {item["name"]: FRONTEND_TO_DB_TYPE[item["type"]] for item in DEFAULT_FIELDS}
 LEGACY_DEFAULT_FIELD_KEYS = {"date_of_birth", "gender", "address"}
+
+# Who may use the student registration form at runtime. A user who manages the form
+# (student_forms.manage) can also open it and register students, so an admin is not locked out
+# just because the role has no explicit students.* permission.
+STUDENT_CREATE_PERMS = ("students.create", "student_forms.manage")
+STUDENT_READ_PERMS = ("students.read", "students.create", "student_forms.manage")
+STUDENT_UPDATE_PERMS = ("students.update", "students.create", "student_forms.manage")
+STUDENT_SUBMIT_PERMS = ("students.submit", "students.create", "student_forms.manage")
 
 
 class FormFieldInput(BaseModel):
@@ -91,6 +102,11 @@ class SubmitRequest(BaseModel):
 
 
 def has_permission(role_permissions, required: str) -> bool:
+    if isinstance(role_permissions, str):
+        try:
+            role_permissions = json.loads(role_permissions)
+        except (ValueError, TypeError):
+            return False
     if not isinstance(role_permissions, list):
         return False
     required = required.replace(":", ".")
@@ -106,7 +122,11 @@ def has_permission(role_permissions, required: str) -> bool:
 
 
 def get_user_role(user: User, db: Session):
-    return db.query(Role).filter(Role.name == user.role).first()
+    # Case/space-insensitive: users.role "Admin" must still find the roles row "admin".
+    name = (user.role or "").strip().lower()
+    if not name:
+        return None
+    return db.query(Role).filter(func.lower(func.trim(Role.name)) == name).first()
 
 
 def is_global_admin(user: User, db: Session) -> bool:
@@ -117,13 +137,20 @@ def is_global_admin(user: User, db: Session) -> bool:
     return role_name in {"super_admin", "superadmin"} or has_permission(role.permissions, "*")
 
 
-def require_permission(required: str):
+def require_any_permission(*required: str):
+    """Allow the request when the user's role has at least one of `required` (global admins always pass)."""
     def checker(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
         role = get_user_role(user, db)
-        if not role or not has_permission(role.permissions, required):
-            raise HTTPException(status_code=403, detail=f"Permission required: {required}")
-        return user
+        if not role:
+            raise HTTPException(status_code=403, detail=f"Role not found for user role: {user.role!r}")
+        if is_global_admin(user, db) or any(has_permission(role.permissions, r) for r in required):
+            return user
+        raise HTTPException(status_code=403, detail=f"Permission required: {required[0]}")
     return checker
+
+
+def require_permission(required: str):
+    return require_any_permission(required)
 
 
 def resolve_tenant_id(user: User, requested_tenant_id, db: Session):
@@ -212,6 +239,16 @@ def get_form_for_tenant(db: Session, tenant_id: int, create: bool = True, create
                                  StudentFormField.is_active.is_(True))
                          .order_by(StudentFormField.sort_order, StudentFormField.id).all())
     return version, section, active_fields
+
+
+def find_inactive_field(db: Session, version_id: int, key: str):
+    """A soft-deleted field with this key. Re-using it avoids a unique (section, key) IntegrityError."""
+    return (db.query(StudentFormField)
+            .join(StudentFormSection, StudentFormField.section_id == StudentFormSection.id)
+            .filter(StudentFormSection.version_id == version_id,
+                    StudentFormField.key == key,
+                    StudentFormField.is_active.is_(False))
+            .first())
 
 
 def serialize_frontend_field(field):
@@ -324,65 +361,84 @@ def save_form(payload: FormSaveRequest, db: Session = Depends(get_db), user: Use
         raise HTTPException(403, "Tenant access required")
     if not payload.fields:
         raise HTTPException(422, "At least one form field is required")
-    version, section, existing = get_form_for_tenant(db, user.tenant_id, created_by=user.id)
-    seen = set()
-    normalized = []
-    for index, item in enumerate(payload.fields):
-        label = item.label.strip()
-        if not label:
-            raise HTTPException(422, "Field label cannot be empty")
-        key = make_key(item.name or item.key or label)
-        if key in seen:
-            raise HTTPException(409, f"Duplicate field name: {key}")
-        seen.add(key)
-        db_type = FRONTEND_TO_DB_TYPE.get(item.type)
-        if not db_type:
-            raise HTTPException(422, f"Unsupported field type: {item.type}")
-        normalized.append((item, key, label, db_type, index))
+    try:
+        version, section, existing = get_form_for_tenant(db, user.tenant_id, created_by=user.id)
 
-    missing_core_fields = CORE_FIELD_KEYS - seen
-    if missing_core_fields:
-        raise HTTPException(
-            422,
-            detail={
-                "message": "Full Name, Email and Phone fields must remain in the form",
-                "missing_fields": sorted(missing_core_fields),
-            },
-        )
+        seen = set()
+        normalized = []
+        for index, item in enumerate(payload.fields):
+            label = (item.label or "").strip()
+            if not label:
+                raise HTTPException(422, "Field label cannot be empty")
+            key = make_key(item.name or item.key or label)
+            if key in seen:
+                raise HTTPException(409, f"Duplicate field name: {key}")
+            seen.add(key)
+            db_type = FRONTEND_TO_DB_TYPE.get(item.type)
+            if not db_type:
+                raise HTTPException(422, f"Unsupported field type: {item.type}")
+            normalized.append((item, key, label, db_type, index))
 
-    existing_by_id = {field.id: field for field in existing}
-    keep_ids = set()
-    for item, key, label, db_type, index in normalized:
-        field = existing_by_id.get(item.id) if item.id else None
-        if field:
-            keep_ids.add(field.id)
-            field.key = key
-            field.label = label
-            field.field_type = db_type
-            field.placeholder = item.placeholder or label
-            field.is_required = item.required
-            field.sort_order = index
-            field.options = item.options or (["Male", "Female", "Other"] if key == "gender" else [])
-            field.is_active = True
-        else:
-            field = StudentFormField(
-                section_id=section.id, key=key, label=label, field_type=db_type,
-                placeholder=item.placeholder or label, help_text=None,
-                is_required=item.required, sort_order=index,
-                options=item.options or (["Male", "Female", "Other"] if key == "gender" else []),
-                validation={}, conditional_rules={},
+        missing_core_fields = CORE_FIELD_KEYS - seen
+        if missing_core_fields:
+            raise HTTPException(
+                422,
+                detail={
+                    "message": "Full Name, Email and Phone fields must remain in the form",
+                    "missing_fields": sorted(missing_core_fields),
+                },
+            )
+
+        existing_by_id = {f.id: f for f in existing}
+        existing_by_key = {f.key: f for f in existing}
+        keep_ids = set()
+
+        for item, key, label, db_type, index in normalized:
+            is_core = key in CORE_FIELD_KEYS
+            # Match by id first, then by key (so a client that omits ids never duplicates a field).
+            field = existing_by_id.get(item.id) if item.id else None
+            if field is None:
+                field = existing_by_key.get(key)
+            if field is None:
+                field = find_inactive_field(db, version.id, key)  # bring back a previously deleted field
+
+            if field is not None and field.key in CORE_FIELD_KEYS and field.key != key:
+                raise HTTPException(422, "Full Name, Email and Phone fields cannot be renamed")
+
+            options = item.options or (["Male", "Female", "Other"] if key == "gender" else [])
+            values = dict(
+                key=key,
+                label=label,
+                # Core fields keep their type and are always required.
+                field_type=CORE_FIELD_DB_TYPES[key] if is_core else db_type,
+                placeholder=item.placeholder or label,
+                is_required=True if is_core else bool(item.required),
+                sort_order=index,
+                options=options,
                 maps_to_profile_field=key if key in PROFILE_FIELDS else None,
                 is_active=True,
             )
-            db.add(field)
-    # Fields omitted from the submitted flat array are deleted (soft delete).
-    for field in existing:
-        if field.id not in keep_ids and field.id not in {item.id for item, *_ in normalized if item.id}:
-            field.is_active = False
-    try:
+            if field:
+                for attr, value in values.items():
+                    setattr(field, attr, value)
+                field.section_id = section.id
+                keep_ids.add(field.id)
+            else:
+                db.add(StudentFormField(
+                    section_id=section.id, help_text=None, validation={}, conditional_rules={}, **values,
+                ))
+
+        # Fields omitted from the submitted flat array are deleted (soft delete).
+        for field in existing:
+            if field.id not in keep_ids:
+                field.is_active = False
+
         db.commit()
         _, _, saved = get_form_for_tenant(db, user.tenant_id, create=False, created_by=user.id)
         return {"message": "Form saved successfully", "fields": [serialize_frontend_field(f) for f in saved]}
+    except HTTPException:
+        db.rollback()
+        raise
     except IntegrityError:
         db.rollback()
         raise HTTPException(409, "Field names must be unique")
@@ -400,19 +456,30 @@ def add_field(payload: FormFieldInput, db: Session = Depends(get_db), user: User
     if any(f.key == key for f in fields): raise HTTPException(409, "Field already exists")
     db_type = FRONTEND_TO_DB_TYPE.get(payload.type)
     if not db_type: raise HTTPException(422, "Unsupported field type")
-    field = StudentFormField(
-        section_id=section.id, key=key, label=payload.label.strip(), field_type=db_type,
-        placeholder=payload.placeholder or payload.label.strip(), help_text=None,
-        is_required=payload.required, sort_order=len(fields),
+    label = payload.label.strip()
+    if not label: raise HTTPException(422, "Field label cannot be empty")
+    values = dict(
+        key=key, label=label, field_type=db_type,
+        placeholder=payload.placeholder or label, help_text=None,
+        is_required=bool(payload.required), sort_order=len(fields),
         options=payload.options or [], validation={}, conditional_rules={},
         maps_to_profile_field=key if key in PROFILE_FIELDS else None, is_active=True,
     )
-    db.add(field)
+    field = find_inactive_field(db, version.id, key)  # re-use a previously deleted field with the same key
+    if field:
+        for attr, value in values.items():
+            setattr(field, attr, value)
+        field.section_id = section.id
+    else:
+        field = StudentFormField(section_id=section.id, **values)
+        db.add(field)
     try:
         db.commit(); db.refresh(field)
         return {"message": "Field added successfully", "field": serialize_frontend_field(field)}
     except IntegrityError:
         db.rollback(); raise HTTPException(409, "Field already exists")
+    except Exception:
+        db.rollback(); raise
 
 
 @router.delete("/fields/{field_id}")
@@ -434,7 +501,7 @@ def delete_field(field_id: int, db: Session = Depends(get_db), user: User = Depe
 # -------------------- STUDENT FORM CONFIG --------------------
 
 @router.get("/config")
-def get_student_form_config(tenant_id: Optional[int] = None, db: Session = Depends(get_db), user: User = Depends(require_permission("students.create"))):
+def get_student_form_config(tenant_id: Optional[int] = None, db: Session = Depends(get_db), user: User = Depends(require_any_permission(*STUDENT_CREATE_PERMS))):
     resolved_tenant = resolve_tenant_id(user, tenant_id, db)
     try:
         version, section, fields = get_form_for_tenant(db, resolved_tenant, created_by=user.id)
@@ -445,7 +512,7 @@ def get_student_form_config(tenant_id: Optional[int] = None, db: Session = Depen
 
 
 @router.post("/drafts")
-def create_student_draft(payload: DraftRequest, db: Session = Depends(get_db), user: User = Depends(require_permission("students.create"))):
+def create_student_draft(payload: DraftRequest, db: Session = Depends(get_db), user: User = Depends(require_any_permission(*STUDENT_CREATE_PERMS))):
     tenant_id = resolve_tenant_id(user, payload.tenant_id, db)
     version, section, fields = get_form_for_tenant(db, tenant_id, created_by=user.id)
     validate_form_data(fields, payload.form_data)
@@ -464,7 +531,7 @@ def create_student_draft(payload: DraftRequest, db: Session = Depends(get_db), u
 
 
 @router.get("/drafts/{submission_id}")
-def get_student_draft(submission_id: int, db: Session = Depends(get_db), user: User = Depends(require_permission("students.read"))):
+def get_student_draft(submission_id: int, db: Session = Depends(get_db), user: User = Depends(require_any_permission(*STUDENT_READ_PERMS))):
     submission = get_submission(db, submission_id)
     if user.tenant_id and submission.tenant_id != user.tenant_id: raise HTTPException(403, "Cannot access another tenant's submission")
     return {"submission_id": submission.id, "form_version_id": submission.form_version_id,
@@ -473,7 +540,7 @@ def get_student_draft(submission_id: int, db: Session = Depends(get_db), user: U
 
 
 @router.put("/drafts/{submission_id}")
-def update_student_draft(submission_id: int, payload: DraftUpdateRequest, db: Session = Depends(get_db), user: User = Depends(require_permission("students.update"))):
+def update_student_draft(submission_id: int, payload: DraftUpdateRequest, db: Session = Depends(get_db), user: User = Depends(require_any_permission(*STUDENT_UPDATE_PERMS))):
     submission = get_submission(db, submission_id)
     if user.tenant_id and submission.tenant_id != user.tenant_id: raise HTTPException(403, "Cannot access another tenant's submission")
     if submission.status != "draft": raise HTTPException(400, "Only draft submissions can be updated")
@@ -490,7 +557,7 @@ def update_student_draft(submission_id: int, payload: DraftUpdateRequest, db: Se
 
 
 @router.post("/submit")
-def submit_student(payload: SubmitRequest, db: Session = Depends(get_db), user: User = Depends(require_permission("students.submit"))):
+def submit_student(payload: SubmitRequest, db: Session = Depends(get_db), user: User = Depends(require_any_permission(*STUDENT_SUBMIT_PERMS))):
     tenant_id = resolve_tenant_id(user, payload.tenant_id, db)
     version, section, fields = get_form_for_tenant(db, tenant_id, created_by=user.id)
     validate_form_data(fields, payload.form_data, require_required=True)

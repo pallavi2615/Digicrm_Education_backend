@@ -69,7 +69,7 @@ class StudentProfile(Base):
     last_qualification = Column(String(200), nullable=True)
     previous_institution = Column(String(255), nullable=True)
     passing_year = Column(Integer, nullable=True)
-    percentage = Column(Float, nullable=True)
+    percentage = Column(String(20), nullable=True)
     interested_course = Column(String(200), nullable=True)
 
     academic_info = Column(
