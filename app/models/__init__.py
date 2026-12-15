@@ -79,6 +79,17 @@ from app.models.student_parent_portal import (
     StudentPortalCertificate,
 )
 
+from app.models.college import College, CollegeUser
+from app.models.college_course import CollegeProgram
+from app.models.college_academic import (
+    CollegeAcademicSession,
+    CollegeIntake,
+)
+from app.models.college_seat import CollegeSeatMatrix
+from app.models.college_application import (
+    CollegeApplication,
+    CollegeApplicationActivity,
+)
 
 __all__ = [
     "Tenant",
@@ -173,4 +184,9 @@ __all__ = [
     "StudentPortalAttendance",
     "StudentPortalResult",
     "StudentPortalCertificate",
+    "College",
+    "CollegeUser",
+    "CollegeAcademicSession",
+    "CollegeIntake",
+    "CollegeSeatMatrix",
 ]
