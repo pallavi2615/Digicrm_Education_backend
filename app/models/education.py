@@ -91,6 +91,7 @@ class EduCourse(Base):
     uuid = Column(UUID(as_uuid=True), unique=True, nullable=False, default=uuid.uuid4, index=True)
 
     name = Column(String(255), nullable=False)
+    code = Column(String(50), nullable=True, index=True)
     mode = Column(String(20), default="Offline")
     duration_months = Column(Integer, default=6)
     fee = Column(Numeric(14, 2), default=0)

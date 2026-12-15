@@ -102,7 +102,8 @@ from app.services.banxx_service import sync_recent_banxx_offers
 from app.routes import student_form_routes
 from app.routes.student_management_routes import router as student_management_router
 from app.models import student_management, student_mgmt_ext
-
+from app.routes import course_management_routes
+from app.routes.student_parent_portal_routes import router as student_parent_portal_router
 
 
 logger = logging.getLogger(__name__)
@@ -211,7 +212,14 @@ app.include_router(
     prefix=settings.API_V1_PREFIX,
 )
 app.include_router(student_management_router, prefix="/api/v1")
-
+app.include_router(
+    course_management_routes.router,
+    prefix=settings.API_V1_PREFIX
+)
+app.include_router(
+    student_parent_portal_router,
+    prefix=settings.API_V1_PREFIX
+)
 
 # Public webhook (no /api/v1 prefix)
 app.include_router(webhook_routes.router)                    

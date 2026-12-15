@@ -1,32 +1,31 @@
+
 from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
+from sqlalchemy import func
 
 from app.db.database import get_db
 from app.core.deps import get_current_user
 from app.models.user import User
 from app.models.tenant import Tenant
-from app.models.master import ModuleMaster, FeatureMaster
-from app.core.module_templates import MODULE_TEMPLATES
-from app.services.tenant_onboarding_service import (
-    activate_modules_for_tenant,
-    deactivate_modules_for_tenant,
-)
+from app.models.role import Role
+from app.models.master import ModuleMaster
+
 
 router = APIRouter(prefix="/tenants", tags=["Tenant Modules"])
 
 
 # =========================================================
-# CATEGORIES (sidebar groups)
+# CATEGORIES
 # =========================================================
 
 CATEGORY_ICONS = {
     "core": "Layers",
     "sales": "KanbanSquare",
     "fintech": "Landmark",
-    "education": "GraduationCap",   # NEW
+    "education": "GraduationCap",
     "marketing": "Megaphone",
     "support": "Headphones",
     "ops": "Zap",
@@ -39,7 +38,7 @@ CATEGORY_ORDER = [
     "core",
     "sales",
     "fintech",
-    "education",                    # NEW
+    "education",
     "marketing",
     "support",
     "ops",
@@ -48,9 +47,6 @@ CATEGORY_ORDER = [
     "admin",
 ]
 
-
-# Platform-only modules: super admin / platform admin see them, tenants never do
-# (hidden from sidebar, from available-modules, and cannot be activated).
 TENANT_HIDDEN_CATEGORIES = {"fintech"}
 TENANT_HIDDEN_KEYS = {"industry_workspace"}
 
@@ -60,15 +56,14 @@ TENANT_HIDDEN_KEYS = {"industry_workspace"}
 # =========================================================
 
 class ActivateModulesPayload(BaseModel):
-    modules: List[str] = Field(..., min_items=1)
+    modules: List[str] = Field(..., min_length=1)
 
 
 class DeactivateModulesPayload(BaseModel):
-    modules: List[str] = Field(..., min_items=1)
+    modules: List[str] = Field(..., min_length=1)
 
 
 class ModuleOrderPayload(BaseModel):
-    # {"module_key": position}  -> saved for the CURRENT tenant only
     order: Dict[str, int]
 
 
@@ -89,6 +84,7 @@ class AddModulePayload(BaseModel):
     sort_order: int = 0
     parent_key: Optional[str] = None
     url_path: Optional[str] = None
+    role: Optional[str] = Field(default=None, min_length=2, max_length=100)
 
 
 class UpdateModulePayload(BaseModel):
@@ -104,6 +100,11 @@ class UpdateModulePayload(BaseModel):
     sort_order: Optional[int] = None
     parent_key: Optional[str] = None
     url_path: Optional[str] = None
+
+
+class RoleModuleAssignmentPayload(BaseModel):
+    role: str = Field(..., min_length=2, max_length=100)
+    modules: List[str] = Field(default_factory=list)
 
 
 # =========================================================
@@ -131,11 +132,6 @@ def get_current_tenant(db: Session, user: User):
 
 
 def require_platform_admin(user: User):
-    """
-    Global module catalog management.
-    Only platform admin or super admin can create/edit modules.
-    """
-
     if user.role == "super_admin":
         return
 
@@ -149,23 +145,21 @@ def require_platform_admin(user: User):
 
 
 def is_platform_user(user: User) -> bool:
-    """Same rule as require_platform_admin, but returns a bool."""
-    return user.role == "super_admin" or (user.role == "admin" and user.tenant_id == 1)
+    return (
+        user.role == "super_admin"
+        or (user.role == "admin" and user.tenant_id == 1)
+    )
 
 
 def is_tenant_hidden(module: ModuleMaster) -> bool:
-    """True for modules tenants must not see or activate."""
     return (
-        (module.category or "").strip().lower() in TENANT_HIDDEN_CATEGORIES
+        (module.category or "").strip().lower()
+        in TENANT_HIDDEN_CATEGORIES
         or module.key in TENANT_HIDDEN_KEYS
     )
 
 
 def get_tenant_order(tenant: Tenant) -> Dict[str, int]:
-    """
-    Per-tenant menu order overrides.
-    getattr keeps the app working even before the module_order column exists.
-    """
     return dict(getattr(tenant, "module_order", None) or {})
 
 
@@ -188,8 +182,223 @@ def serialize_module(module: ModuleMaster):
     }
 
 
+def normalize_role_name(role_name: str) -> str:
+    return (
+        (role_name or "")
+        .strip()
+        .lower()
+        .replace(" ", "_")
+        .replace("-", "_")
+    )
+
+
+def require_tenant_admin(user: User):
+    if user.role not in ("admin", "super_admin"):
+        raise HTTPException(
+            status_code=403,
+            detail="Only tenant admins can manage role modules"
+        )
+
+
+def tenant_roles_query(db: Session, tenant: Tenant):
+    return db.query(Role)
+
+
+def get_assignable_role(db: Session, role_name: str):
+    role_key = normalize_role_name(role_name)
+
+    if not role_key:
+        raise HTTPException(
+            status_code=400,
+            detail="Role name is required"
+        )
+
+    roles = db.query(Role).all()
+
+    for role in roles:
+        if normalize_role_name(role.name) == role_key:
+            return {
+                "id": role.id,
+                "name": normalize_role_name(role.name),
+                "label": role.label or role.name,
+                "is_custom": True,
+            }
+
+    raise HTTPException(
+        status_code=404,
+        detail=f"Role '{role_name}' not found in database"
+    )
+
+
 # =========================================================
-# 1. ADD NEW MODULE            (SUPER ADMIN ONLY)
+# ROLE PERMISSIONS + MODULE ASSIGNMENT STORAGE
+# =========================================================
+#
+# IMPORTANT:
+# Role.permissions is an existing JSON array.
+#
+# Existing examples:
+# ["*"]
+# ["dashboard", "leads", "contacts"]
+# ["dashboard:create", "dashboard:view"]
+#
+# We will continue using this same array.
+#
+# Module keys are identified by matching exact values against
+# ModuleMaster.key.
+#
+# Permission strings such as dashboard:create are preserved.
+# They are NOT treated as module keys.
+# =========================================================
+
+def get_all_module_keys(db: Session) -> set:
+    rows = db.query(ModuleMaster.key).all()
+
+    return {
+        str(row[0]).strip()
+        for row in rows
+        if row[0] and str(row[0]).strip()
+    }
+
+
+def get_role_permission_values(role: Role) -> List[str]:
+    permissions = role.permissions or []
+
+    if isinstance(permissions, list):
+        return [
+            str(item).strip()
+            for item in permissions
+            if isinstance(item, str) and item.strip()
+        ]
+
+    # Backward compatibility if any old record uses a dictionary.
+    if isinstance(permissions, dict):
+        values = []
+
+        for key, value in permissions.items():
+            if key.startswith("_"):
+                continue
+
+            if value:
+                values.append(str(key).strip())
+
+        return values
+
+    return []
+
+
+def get_global_role_module_keys(
+    role: Role,
+    db: Session
+) -> List[str]:
+    """
+    Read only actual ModuleMaster keys from Role.permissions.
+
+    Permission actions such as dashboard:create remain separate
+    and are not returned as module assignments.
+    """
+    permission_values = get_role_permission_values(role)
+    known_module_keys = get_all_module_keys(db)
+
+    assigned = {
+        value
+        for value in permission_values
+        if value in known_module_keys
+    }
+
+    return sorted(assigned)
+
+
+def set_global_role_module_keys(
+    role: Role,
+    module_keys: set,
+    db: Session
+) -> List[str]:
+    """
+    Update module assignments without overwriting permissions.
+
+    Existing permission strings are preserved.
+    Existing module keys are replaced by the requested final
+    module list.
+    """
+    current_permissions = get_role_permission_values(role)
+    known_module_keys = get_all_module_keys(db)
+
+    # Keep all non-module permissions unchanged.
+    preserved_permissions = [
+        permission
+        for permission in current_permissions
+        if permission not in known_module_keys
+    ]
+
+    normalized_modules = {
+        str(key).strip()
+        for key in module_keys
+        if isinstance(key, str) and str(key).strip()
+    }
+
+    # Keep the original JSON list format.
+    role.permissions = sorted(
+        set(preserved_permissions) | normalized_modules
+    )
+
+    return sorted(normalized_modules)
+
+
+def get_role_module_settings(tenant: Tenant) -> Dict[str, List[str]]:
+    settings = dict(tenant.settings or {})
+    raw = settings.get("role_modules") or {}
+
+    if not isinstance(raw, dict):
+        return {}
+
+    result = {}
+
+    for role, keys in raw.items():
+        if not isinstance(keys, list):
+            continue
+
+        role_key = normalize_role_name(role)
+
+        valid_keys = {
+            str(key).strip()
+            for key in keys
+            if isinstance(key, str) and key.strip()
+        }
+
+        result[role_key] = sorted(valid_keys)
+
+    return result
+
+
+def get_tenant_available_module_keys(
+    db: Session,
+    tenant: Tenant,
+    user: User
+) -> set:
+    enabled = set(tenant.enabled_modules or [])
+
+    active_modules = (
+        db.query(ModuleMaster)
+        .filter(
+            ModuleMaster.key.in_(enabled),
+            ModuleMaster.is_active == True
+        )
+        .all()
+        if enabled else []
+    )
+
+    if not is_platform_user(user):
+        active_modules = [
+            module for module in active_modules
+            if not is_tenant_hidden(module)
+        ]
+
+    return {module.key for module in active_modules}
+
+
+# =========================================================
+# 1. ADD NEW MODULE
 # POST /tenants/add-module
 # =========================================================
 
@@ -199,11 +408,6 @@ def add_module(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """
-    Create a new module in global module_master catalog.
-    Only platform admin can add modules.
-    """
-
     require_platform_admin(user)
 
     module_key = payload.key.strip().lower().replace(" ", "_")
@@ -215,17 +419,40 @@ def add_module(
             detail="Module key and name are required"
         )
 
-    existing = db.query(ModuleMaster).filter(
-        ModuleMaster.key == module_key
+    existing_by_key = db.query(ModuleMaster).filter(
+        func.lower(ModuleMaster.key) == module_key.lower()
     ).first()
 
-    if existing:
+    if existing_by_key:
         raise HTTPException(
             status_code=409,
-            detail=f"Module '{module_key}' already exists"
+            detail={
+                "message": "This module is already available. Duplicate module cannot be added.",
+                "existing_module": {
+                    "id": existing_by_key.id,
+                    "key": existing_by_key.key,
+                    "name": existing_by_key.name,
+                },
+            },
         )
 
-    # Validate parent module
+    existing_by_name = db.query(ModuleMaster).filter(
+        func.lower(ModuleMaster.name) == module_name.lower()
+    ).first()
+
+    if existing_by_name:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "A module with this name already exists. Duplicate module cannot be added.",
+                "existing_module": {
+                    "id": existing_by_name.id,
+                    "key": existing_by_name.key,
+                    "name": existing_by_name.name,
+                },
+            },
+        )
+
     if payload.parent_key:
         parent = db.query(ModuleMaster).filter(
             ModuleMaster.key == payload.parent_key
@@ -237,14 +464,13 @@ def add_module(
                 detail="Parent module does not exist"
             )
 
-    # Validate dependencies
     if payload.dependencies:
         dependency_modules = db.query(ModuleMaster).filter(
             ModuleMaster.key.in_(payload.dependencies),
             ModuleMaster.is_active == True
         ).all()
 
-        found_keys = {m.key for m in dependency_modules}
+        found_keys = {module.key for module in dependency_modules}
         missing = set(payload.dependencies) - found_keys
 
         if missing:
@@ -274,13 +500,58 @@ def add_module(
 
     try:
         db.add(module)
+        db.flush()
+
+        assigned_role = None
+
+        if payload.role:
+            role_key = normalize_role_name(payload.role)
+
+            role = next(
+                (
+                    item for item in db.query(Role).all()
+                    if normalize_role_name(item.name) == role_key
+                ),
+                None,
+            )
+
+            if not role:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Role '{payload.role}' not found in database",
+                )
+
+            assigned_keys = set(
+                get_global_role_module_keys(role, db)
+            )
+
+            assigned_keys.add(module_key)
+            assigned_keys.update(payload.dependencies or [])
+
+            saved_keys = set_global_role_module_keys(
+                role,
+                assigned_keys,
+                db
+            )
+
+            assigned_role = {
+                "id": role.id,
+                "name": normalize_role_name(role.name),
+                "label": role.label or role.name,
+                "is_custom": True,
+                "modules": saved_keys,
+            }
+
         db.commit()
         db.refresh(module)
 
         return {
             "success": True,
-            "message": "Module added successfully",
-            "module": serialize_module(module)
+            "message": "Module added successfully" + (
+                " and assigned to role" if assigned_role else ""
+            ),
+            "module": serialize_module(module),
+            "assigned_role": assigned_role,
         }
 
     except Exception:
@@ -289,7 +560,7 @@ def add_module(
 
 
 # =========================================================
-# 2. GET ALL MODULES IN GLOBAL CATALOG   (SUPER ADMIN ONLY)
+# 2. GET ALL GLOBAL MODULES
 # GET /tenants/all-modules
 # =========================================================
 
@@ -298,11 +569,6 @@ def get_all_modules(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """
-    Return all modules from global catalog.
-    Platform admin can see active and inactive modules.
-    """
-
     require_platform_admin(user)
 
     modules = db.query(ModuleMaster).order_by(
@@ -311,13 +577,13 @@ def get_all_modules(
     ).all()
 
     return {
-        "modules": [serialize_module(m) for m in modules],
+        "modules": [serialize_module(module) for module in modules],
         "total": len(modules)
     }
 
 
 # =========================================================
-# 3. GET AVAILABLE MODULES FOR CURRENT TENANT   (TENANT)
+# 3. GET AVAILABLE MODULES FOR CURRENT TENANT
 # GET /tenants/available-modules
 # =========================================================
 
@@ -326,11 +592,6 @@ def get_available_modules(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """
-    Return active global modules and current tenant activation status.
-    sort_order is the tenant's own order when they have changed it.
-    """
-
     tenant = get_current_tenant(db, user)
 
     modules = db.query(ModuleMaster).filter(
@@ -341,7 +602,10 @@ def get_available_modules(
     ).all()
 
     if not is_platform_user(user):
-        modules = [m for m in modules if not is_tenant_hidden(m)]
+        modules = [
+            module for module in modules
+            if not is_tenant_hidden(module)
+        ]
 
     enabled_keys = set(tenant.enabled_modules or [])
     overrides = get_tenant_order(tenant)
@@ -351,26 +615,32 @@ def get_available_modules(
     for module in modules:
         result.append({
             **serialize_module(module),
-            "sort_order": overrides.get(module.key, module.sort_order),
+            "sort_order": overrides.get(
+                module.key,
+                module.sort_order
+            ),
             "default_sort_order": module.sort_order,
-            "is_enabled": (
-                module.key in enabled_keys or module.is_always_on
-            )
+            "is_enabled": module.key in enabled_keys
         })
 
-    result.sort(key=lambda m: (m["sort_order"], m["id"]))
+    result.sort(
+        key=lambda module: (
+            module["sort_order"],
+            module["id"]
+        )
+    )
 
     return {
         "modules": result,
         "total": len(result),
         "enabled_count": sum(
-            1 for m in result if m["is_enabled"]
+            1 for module in result if module["is_enabled"]
         )
     }
 
 
 # =========================================================
-# 4. UPDATE MODULE DETAILS   (SUPER ADMIN ONLY)
+# 4. UPDATE MODULE DETAILS
 # PUT /tenants/update-module/{module_id}
 # =========================================================
 
@@ -396,7 +666,9 @@ def update_module(
     update_data = payload.dict(exclude_unset=True)
 
     if update_data.get("category"):
-        update_data["category"] = update_data["category"].strip().lower()
+        update_data["category"] = (
+            update_data["category"].strip().lower()
+        )
 
     if "parent_key" in update_data and update_data["parent_key"]:
         if update_data["parent_key"] == module.key:
@@ -415,7 +687,10 @@ def update_module(
                 detail="Parent module does not exist"
             )
 
-    if "dependencies" in update_data and update_data["dependencies"] is not None:
+    if (
+        "dependencies" in update_data
+        and update_data["dependencies"] is not None
+    ):
         dependency_keys = update_data["dependencies"]
 
         if module.key in dependency_keys:
@@ -460,7 +735,7 @@ def update_module(
 
 
 # =========================================================
-# 5. ACTIVATE / ADD MODULES TO CURRENT TENANT   (TENANT ADMIN)
+# 5. ACTIVATE MODULES FOR CURRENT TENANT
 # POST /tenants/activate-modules
 # =========================================================
 
@@ -470,11 +745,6 @@ def activate_modules(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """
-    Activate modules for current tenant.
-    Existing modules are preserved.
-    """
-
     if user.role not in ("admin", "super_admin"):
         raise HTTPException(
             status_code=403,
@@ -490,7 +760,7 @@ def activate_modules(
         ModuleMaster.is_active == True
     ).all()
 
-    module_map = {m.key: m for m in modules}
+    module_map = {module.key: module for module in modules}
 
     invalid = requested_keys - set(module_map.keys())
 
@@ -504,7 +774,10 @@ def activate_modules(
         )
 
     if not is_platform_user(user):
-        hidden = sorted(k for k, m in module_map.items() if is_tenant_hidden(m))
+        hidden = sorted(
+            key for key, module in module_map.items()
+            if is_tenant_hidden(module)
+        )
 
         if hidden:
             raise HTTPException(
@@ -512,9 +785,7 @@ def activate_modules(
                 detail=f"Not available for tenants: {', '.join(hidden)}"
             )
 
-    # Automatically include dependencies
     modules_to_enable = set(requested_keys)
-
     changed = True
 
     while changed:
@@ -537,13 +808,12 @@ def activate_modules(
                     modules_to_enable.add(dependency)
                     changed = True
 
-    # Validate all resolved modules
     valid_modules = db.query(ModuleMaster).filter(
         ModuleMaster.key.in_(modules_to_enable),
         ModuleMaster.is_active == True
     ).all()
 
-    valid_keys = {m.key for m in valid_modules}
+    valid_keys = {module.key for module in valid_modules}
 
     if modules_to_enable - valid_keys:
         raise HTTPException(
@@ -558,15 +828,6 @@ def activate_modules(
     previous_modules = current_modules.copy()
 
     current_modules.update(modules_to_enable)
-
-    # Keep always-on modules
-    always_on = db.query(ModuleMaster.key).filter(
-        ModuleMaster.is_active == True,
-        ModuleMaster.is_always_on == True
-    ).all()
-
-    current_modules.update(row[0] for row in always_on)
-
     tenant.enabled_modules = sorted(current_modules)
 
     try:
@@ -589,7 +850,7 @@ def activate_modules(
 
 
 # =========================================================
-# 5a. DEACTIVATE MODULES FOR CURRENT TENANT   (TENANT ADMIN)
+# 5a. DEACTIVATE MODULES FOR CURRENT TENANT
 # POST /tenants/deactivate-modules
 # =========================================================
 
@@ -599,12 +860,6 @@ def deactivate_modules(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """
-    Disable modules for the current tenant only.
-    - always-on modules cannot be disabled
-    - a module cannot be disabled while another enabled module depends on it
-    """
-
     if user.role not in ("admin", "super_admin"):
         raise HTTPException(
             status_code=403,
@@ -616,40 +871,35 @@ def deactivate_modules(
     requested = set(payload.modules)
     current = set(tenant.enabled_modules or [])
 
-    always_on = {
-        row[0] for row in db.query(ModuleMaster.key).filter(
-            ModuleMaster.is_active == True,
-            ModuleMaster.is_always_on == True
-        ).all()
-    }
-
-    locked = requested & always_on
-    if locked:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Always-on modules cannot be disabled: {', '.join(sorted(locked))}"
-        )
-
     not_enabled = requested - current
+
     if not_enabled:
         raise HTTPException(
             status_code=400,
-            detail=f"Modules are not enabled: {', '.join(sorted(not_enabled))}"
+            detail=(
+                "Modules are not enabled: "
+                + ", ".join(sorted(not_enabled))
+            )
         )
 
     remaining = current - requested
 
-    # Block if a module that stays enabled still depends on one being removed
     still_enabled = db.query(ModuleMaster).filter(
         ModuleMaster.key.in_(remaining),
         ModuleMaster.is_active == True
     ).all() if remaining else []
 
     blocking = []
-    for m in still_enabled:
-        needed = sorted(set(m.dependencies or []) & requested)
+
+    for module in still_enabled:
+        needed = sorted(
+            set(module.dependencies or []) & requested
+        )
+
         if needed:
-            blocking.append(f"{m.key} needs {', '.join(needed)}")
+            blocking.append(
+                f"{module.key} needs {', '.join(needed)}"
+            )
 
     if blocking:
         raise HTTPException(
@@ -659,10 +909,11 @@ def deactivate_modules(
 
     tenant.enabled_modules = sorted(remaining)
 
-    # drop saved menu order for the removed modules
     if hasattr(tenant, "module_order"):
         tenant.module_order = {
-            k: v for k, v in get_tenant_order(tenant).items() if k not in requested
+            key: value
+            for key, value in get_tenant_order(tenant).items()
+            if key not in requested
         }
 
     try:
@@ -683,7 +934,7 @@ def deactivate_modules(
 
 
 # =========================================================
-# 5b. CHANGE MENU ORDER FOR CURRENT TENANT   (TENANT ADMIN)
+# 5b. CHANGE MENU ORDER FOR CURRENT TENANT
 # PUT /tenants/my-module-order
 # =========================================================
 
@@ -693,11 +944,6 @@ def set_my_module_order(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """
-    Tenant admin changes the menu order of ITS OWN workspace only.
-    The global catalog (module_master) is never touched.
-    """
-
     if user.role not in ("admin", "super_admin"):
         raise HTTPException(
             status_code=403,
@@ -712,25 +958,24 @@ def set_my_module_order(
             detail="Order cannot be empty"
         )
 
-    always_on = db.query(ModuleMaster.key).filter(
-        ModuleMaster.is_active == True,
-        ModuleMaster.is_always_on == True
-    ).all()
-
-    allowed = set(tenant.enabled_modules or []) | {row[0] for row in always_on}
-
+    allowed = set(tenant.enabled_modules or [])
     unknown = set(payload.order.keys()) - allowed
 
     if unknown:
         raise HTTPException(
             status_code=400,
-            detail=f"Modules not enabled for this tenant: {', '.join(sorted(unknown))}"
+            detail=(
+                "Modules not enabled for this tenant: "
+                + ", ".join(sorted(unknown))
+            )
         )
 
     merged = get_tenant_order(tenant)
-    merged.update({key: int(pos) for key, pos in payload.order.items()})
+    merged.update({
+        key: int(position)
+        for key, position in payload.order.items()
+    })
 
-    # assign a NEW dict so SQLAlchemy detects the JSON change
     tenant.module_order = merged
 
     try:
@@ -749,7 +994,215 @@ def set_my_module_order(
 
 
 # =========================================================
-# 6. GET CURRENT TENANT MODULES (SIDEBAR MENU)   (EVERY USER)
+# 5c. ROLE-WISE GLOBAL MODULE ASSIGNMENT
+# =========================================================
+
+@router.get("/role-module-roles")
+def get_role_module_roles(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    require_platform_admin(user)
+
+    roles = db.query(Role).order_by(
+        Role.label,
+        Role.name
+    ).all()
+
+    result = []
+
+    for role in roles:
+        assigned = get_global_role_module_keys(role, db)
+
+        result.append({
+            "id": role.id,
+            "name": normalize_role_name(role.name),
+            "label": role.label or role.name,
+            "is_custom": True,
+            "assigned_modules_count": len(assigned),
+        })
+
+    return {
+        "roles": result,
+        "total": len(result)
+    }
+
+
+@router.get("/role-modules/{role_name}")
+def get_role_modules(
+    role_name: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    require_platform_admin(user)
+
+    role_data = get_assignable_role(db, role_name)
+
+    role = db.query(Role).filter(
+        Role.id == role_data["id"]
+    ).first()
+
+    assigned_keys = set(
+        get_global_role_module_keys(role, db)
+    )
+
+    modules = db.query(ModuleMaster).filter(
+        ModuleMaster.is_active == True
+    ).order_by(
+        ModuleMaster.sort_order,
+        ModuleMaster.id
+    ).all()
+
+    module_rows = [
+        {
+            **serialize_module(module),
+            "is_assigned": module.key in assigned_keys,
+            "is_enabled_for_tenant": None,
+        }
+        for module in modules
+    ]
+
+    module_rows.sort(
+        key=lambda item: (
+            not item["is_assigned"],
+            item["sort_order"],
+            item["id"],
+        )
+    )
+
+    assigned_module_details = [
+        item for item in module_rows
+        if item["is_assigned"]
+    ]
+
+    available_modules = [
+        item for item in module_rows
+        if not item["is_assigned"]
+    ]
+
+    return {
+        "role": role_data,
+        "assigned_modules": sorted(assigned_keys),
+        "assigned_module_details": assigned_module_details,
+        "available_modules": available_modules,
+        "modules": module_rows,
+        "total": len(module_rows),
+        "assigned_count": len(assigned_module_details),
+        "unassigned_count": len(available_modules),
+        "assignment_scope": "global",
+    }
+
+
+@router.post("/role-modules")
+def save_role_modules(
+    payload: RoleModuleAssignmentPayload,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Save the final global module assignment for a role.
+
+    payload.modules contains actual ModuleMaster.key values only.
+    Permission actions such as dashboard:create are preserved.
+    """
+    require_platform_admin(user)
+
+    role_data = get_assignable_role(db, payload.role)
+
+    role = db.query(Role).filter(
+        Role.id == role_data["id"]
+    ).first()
+
+    requested_keys = {
+        str(key).strip()
+        for key in payload.modules
+        if isinstance(key, str) and key.strip()
+    }
+
+    requested_modules = (
+        db.query(ModuleMaster)
+        .filter(
+            ModuleMaster.key.in_(requested_keys),
+            ModuleMaster.is_active == True,
+        )
+        .all()
+        if requested_keys else []
+    )
+
+    module_map = {
+        module.key: module
+        for module in requested_modules
+    }
+
+    invalid = requested_keys - set(module_map)
+
+    if invalid:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": "Unknown or inactive modules",
+                "modules": sorted(invalid)
+            },
+        )
+
+    # Include active dependencies automatically.
+    modules_to_assign = set(requested_keys)
+    pending = list(requested_keys)
+
+    while pending:
+        current = pending.pop()
+        module = module_map.get(current)
+
+        if not module:
+            continue
+
+        for dependency in module.dependencies or []:
+            if dependency in modules_to_assign:
+                continue
+
+            dependency_module = db.query(ModuleMaster).filter(
+                ModuleMaster.key == dependency,
+                ModuleMaster.is_active == True,
+            ).first()
+
+            if not dependency_module:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Dependency '{dependency}' is unavailable",
+                )
+
+            modules_to_assign.add(dependency)
+            module_map[dependency] = dependency_module
+            pending.append(dependency)
+
+    # This replaces only module keys.
+    # Permission actions and "*" remain untouched.
+    saved_keys = set_global_role_module_keys(
+        role,
+        modules_to_assign,
+        db
+    )
+
+    try:
+        db.commit()
+        db.refresh(role)
+
+    except Exception:
+        db.rollback()
+        raise
+
+    return {
+        "success": True,
+        "message": "Global role modules assigned successfully",
+        "role": role_data,
+        "modules": saved_keys,
+        "total": len(saved_keys),
+        "assignment_scope": "global",
+    }
+
+
+# =========================================================
+# 6. GET CURRENT USER MODULES (SIDEBAR MENU)
 # GET /tenants/my-modules
 # =========================================================
 
@@ -760,27 +1213,69 @@ def get_my_modules(
 ):
     overrides: Dict[str, int] = {}
 
-    # Super admin gets all active modules
+    # Super admin gets all active modules.
     if current_user.role == "super_admin":
         all_modules = db.query(ModuleMaster).filter(
             ModuleMaster.is_active == True
-        ).order_by(ModuleMaster.sort_order).all()
+        ).order_by(
+            ModuleMaster.sort_order
+        ).all()
 
     else:
         tenant = get_current_tenant(db, current_user)
 
         overrides = get_tenant_order(tenant)
 
-        enabled_keys = set(tenant.enabled_modules or [])
+        current_role_name = normalize_role_name(
+            current_user.role
+        )
 
-        # Always-on modules are included automatically
-        always_on = db.query(ModuleMaster).filter(
-            ModuleMaster.is_always_on == True,
-            ModuleMaster.is_active == True
-        ).all()
+        db_roles = db.query(Role).all()
 
-        for module in always_on:
-            enabled_keys.add(module.key)
+        matched_role = next(
+            (
+                role for role in db_roles
+                if normalize_role_name(role.name) == current_role_name
+            ),
+            None,
+        )
+
+        assigned_keys = (
+            set(get_global_role_module_keys(matched_role, db))
+            if matched_role else set()
+        )
+
+        enabled_keys = set(assigned_keys)
+
+        # Include active parent modules for assigned child modules
+        # so that the sidebar tree can be displayed correctly.
+        if enabled_keys:
+            active_module_lookup = {
+                module.key: module
+                for module in db.query(ModuleMaster).filter(
+                    ModuleMaster.is_active == True
+                ).all()
+            }
+
+            pending_keys = list(enabled_keys)
+
+            while pending_keys:
+                current_key = pending_keys.pop()
+                current_module = active_module_lookup.get(
+                    current_key
+                )
+
+                if not current_module or not current_module.parent_key:
+                    continue
+
+                parent_key = current_module.parent_key
+
+                if (
+                    parent_key not in enabled_keys
+                    and parent_key in active_module_lookup
+                ):
+                    enabled_keys.add(parent_key)
+                    pending_keys.append(parent_key)
 
         if not enabled_keys:
             return {"modules": []}
@@ -788,13 +1283,18 @@ def get_my_modules(
         all_modules = db.query(ModuleMaster).filter(
             ModuleMaster.key.in_(enabled_keys),
             ModuleMaster.is_active == True
-        ).order_by(ModuleMaster.sort_order).all()
+        ).order_by(
+            ModuleMaster.sort_order
+        ).all()
 
-    # Tenants never see platform-only modules, even if already enabled earlier
+    # Tenants never see platform-only modules.
     if not is_platform_user(current_user):
-        all_modules = [m for m in all_modules if not is_tenant_hidden(m)]
+        all_modules = [
+            module for module in all_modules
+            if not is_tenant_hidden(module)
+        ]
 
-    # Build menu tree (tenant order overrides the catalog order)
+    # Build sidebar menu tree.
     module_map = {}
 
     for module in all_modules:
@@ -805,7 +1305,10 @@ def get_my_modules(
             "url": module.url_path or f"/{module.key}",
             "parent_key": module.parent_key,
             "category": (module.category or "other").lower(),
-            "sort_order": overrides.get(module.key, module.sort_order),
+            "sort_order": overrides.get(
+                module.key,
+                module.sort_order
+            ),
             "children": [],
         }
 
@@ -814,12 +1317,15 @@ def get_my_modules(
     for module in all_modules:
         node = module_map[module.key]
 
-        if module.parent_key and module.parent_key in module_map:
+        if (
+            module.parent_key
+            and module.parent_key in module_map
+        ):
             module_map[module.parent_key]["children"].append(node)
         else:
             top_level.append(node)
 
-    sort_key = lambda x: x.get("sort_order", 999)
+    sort_key = lambda item: item.get("sort_order", 999)
 
     for node in module_map.values():
         node["children"].sort(key=sort_key)
@@ -835,7 +1341,10 @@ def get_my_modules(
             groups[category] = {
                 "key": category,
                 "label": category.upper(),
-                "icon": CATEGORY_ICONS.get(category, "Layers"),
+                "icon": CATEGORY_ICONS.get(
+                    category,
+                    "Layers"
+                ),
                 "items": [],
             }
 

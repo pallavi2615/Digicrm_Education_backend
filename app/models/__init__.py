@@ -67,6 +67,19 @@ from app.models.student_form import (
 )
 
 
+from app.models.course_management import (
+    EduAcademicYear,
+    EduSemester,
+    EduCourseSeat,
+)
+from app.models.student_parent_portal import (
+    ParentStudentLink,
+    StudentPortalAttendance,
+    StudentPortalResult,
+    StudentPortalCertificate,
+)
+
+
 __all__ = [
     "Tenant",
     "User",
@@ -153,5 +166,11 @@ __all__ = [
     "StudentFormSection",
     "StudentFormField",
     "StudentFormSubmission",
-
+    "EduAcademicYear",
+    "EduSemester",
+    "EduCourseSeat",
+    "ParentStudentLink",
+    "StudentPortalAttendance",
+    "StudentPortalResult",
+    "StudentPortalCertificate",
 ]
