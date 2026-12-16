@@ -90,6 +90,18 @@ from app.models.college_application import (
     CollegeApplication,
     CollegeApplicationActivity,
 )
+from app.models.college_application_document import (
+    CollegeApplicationDocument,
+    CollegeApplicationDocumentActivity,
+)
+from app.models.college_admission import (
+    CollegeAdmission,
+    CollegeAdmissionActivity,
+)
+from app.models.college_student import (
+    CollegeStudent,
+    CollegeStudentActivity,
+)
 
 __all__ = [
     "Tenant",
@@ -189,4 +201,8 @@ __all__ = [
     "CollegeAcademicSession",
     "CollegeIntake",
     "CollegeSeatMatrix",
+    "CollegeAdmission",
+    "CollegeAdmissionActivity",
+    "CollegeStudent",
+    "CollegeStudentActivity",
 ]

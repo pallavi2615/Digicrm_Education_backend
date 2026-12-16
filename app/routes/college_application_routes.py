@@ -4,11 +4,13 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.inspection import inspect
 
 from app.db.database import get_db
 from app.core.deps import get_current_user
 
 from app.models.user import User
+from app.models.student import StudentProfile
 from app.models.college import College, CollegeUser, Campus
 from app.models.college_course import CollegeProgram
 from app.models.college_academic import CollegeAcademicSession
@@ -34,6 +36,10 @@ router = APIRouter(
     tags=["College Application Management"],
 )
 
+
+# ============================================================
+# COMMON HELPERS
+# ============================================================
 
 def get_college_or_404(
     db: Session,
@@ -81,6 +87,9 @@ def get_application_or_404(
     )
 
     if user.role != "super_admin":
+        if not user.tenant_id:
+            raise HTTPException(403, "Tenant not found")
+
         query = query.filter(
             CollegeApplication.tenant_id == user.tenant_id
         )
@@ -115,6 +124,24 @@ def add_activity(
     )
     db.add(activity)
 
+
+def get_model_label(obj, candidates, fallback):
+    """
+    Read a display label without assuming every model
+    uses the same column name.
+    """
+    for field in candidates:
+        value = getattr(obj, field, None)
+
+        if value is not None and str(value).strip():
+            return str(value)
+
+    return f"{fallback} #{obj.id}"
+
+
+# ============================================================
+# VALIDATE APPLICATION AND RELATED DROPDOWN IDS
+# ============================================================
 
 def validate_application_scope(
     db: Session,
@@ -160,20 +187,269 @@ def validate_application_scope(
             raise HTTPException(404, "Active campus not found")
 
     if payload.academic_session_id:
-        session = db.query(CollegeAcademicSession).filter(
+        academic_session = db.query(CollegeAcademicSession).filter(
             CollegeAcademicSession.id == payload.academic_session_id,
             CollegeAcademicSession.college_id == college.id,
             CollegeAcademicSession.tenant_id == college.tenant_id,
         ).first()
 
-        if not session:
+        if not academic_session:
             raise HTTPException(404, "Academic session not found")
 
     return application
 
 
 # ============================================================
+# FORM DROPDOWN 1: COLLEGES
+# GET /college/dropdowns/colleges
+# ============================================================
+
+@router.get("/dropdowns/colleges")
+def college_dropdown(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    query = db.query(College).filter(
+        College.is_active.is_(True)
+    )
+
+    if current_user.role != "super_admin":
+        if not current_user.tenant_id:
+            raise HTTPException(403, "Tenant not found")
+
+        query = query.filter(
+            College.tenant_id == current_user.tenant_id
+        )
+
+    if current_user.role not in ("super_admin", "admin"):
+        assigned_ids = db.query(
+            CollegeUser.college_id
+        ).filter(
+            CollegeUser.user_id == current_user.id,
+            CollegeUser.tenant_id == current_user.tenant_id,
+        )
+
+        query = query.filter(College.id.in_(assigned_ids))
+
+    rows = query.order_by(
+        College.institution_name.asc()
+    ).all()
+
+    return [
+        {
+            "id": row.id,
+            "label": row.institution_name,
+            "institution_name": row.institution_name,
+        }
+        for row in rows
+    ]
+
+
+# ============================================================
+# FORM DROPDOWN 2: PROGRAMS
+# GET /college/dropdowns/programs?college_id=1
+# ============================================================
+
+@router.get("/dropdowns/programs")
+def program_dropdown(
+    college_id: int = Query(gt=0),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    college = get_college_or_404(
+        db, college_id, current_user
+    )
+
+    rows = db.query(CollegeProgram).filter(
+        CollegeProgram.tenant_id == college.tenant_id,
+        CollegeProgram.college_id == college.id,
+        CollegeProgram.is_active.is_(True),
+        CollegeProgram.application_visible.is_(True),
+    ).order_by(
+        CollegeProgram.id.desc()
+    ).all()
+
+    return [
+        {
+            "id": row.id,
+            "label": get_model_label(
+                row,
+                ["program_name", "name", "title", "course_name"],
+                "Program",
+            ),
+            "college_id": row.college_id,
+        }
+        for row in rows
+    ]
+
+
+# ============================================================
+# FORM DROPDOWN 3: CAMPUSES
+# GET /college/dropdowns/campuses?college_id=1
+# ============================================================
+
+@router.get("/dropdowns/campuses")
+def campus_dropdown(
+    college_id: int = Query(gt=0),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    college = get_college_or_404(
+        db, college_id, current_user
+    )
+
+    rows = db.query(Campus).filter(
+        Campus.tenant_id == college.tenant_id,
+        Campus.college_id == college.id,
+        Campus.is_active.is_(True),
+    ).order_by(
+        Campus.id.desc()
+    ).all()
+
+    return [
+        {
+            "id": row.id,
+            "label": get_model_label(
+                row,
+                ["campus_name", "name", "campus_title", "title"],
+                "Campus",
+            ),
+            "college_id": row.college_id,
+        }
+        for row in rows
+    ]
+
+
+# ============================================================
+# FORM DROPDOWN 4: ACADEMIC SESSIONS
+# GET /college/dropdowns/academic-sessions?college_id=1
+# ============================================================
+
+@router.get("/dropdowns/academic-sessions")
+def academic_session_dropdown(
+    college_id: int = Query(gt=0),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    college = get_college_or_404(
+        db, college_id, current_user
+    )
+
+    rows = db.query(CollegeAcademicSession).filter(
+        CollegeAcademicSession.tenant_id == college.tenant_id,
+        CollegeAcademicSession.college_id == college.id,
+    ).order_by(
+        CollegeAcademicSession.id.desc()
+    ).all()
+
+    return [
+        {
+            "id": row.id,
+            "label": get_model_label(
+                row,
+                [
+                    "session_name",
+                    "academic_year",
+                    "session",
+                    "name",
+                    "title",
+                    "year",
+                ],
+                "Academic Session",
+            ),
+            "college_id": row.college_id,
+        }
+        for row in rows
+    ]
+
+
+# ============================================================
+# FORM DROPDOWN 5: STUDENT APPLICATIONS
+# GET /college/dropdowns/student-applications?college_id=1
+# ============================================================
+
+@router.get("/dropdowns/student-applications")
+def student_application_dropdown(
+    college_id: int = Query(gt=0),
+    search: str = Query(default=None),
+    skip: int = Query(default=0, ge=0),
+    limit: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    college = get_college_or_404(
+        db, college_id, current_user
+    )
+
+    existing_application_ids = db.query(
+        CollegeApplication.application_id
+    ).filter(
+        CollegeApplication.tenant_id == college.tenant_id,
+        CollegeApplication.college_id == college.id,
+    )
+
+    query = (
+        db.query(
+            StudentApplication,
+            StudentProfile,
+            User,
+        )
+        .join(
+            StudentProfile,
+            StudentProfile.id == StudentApplication.student_profile_id,
+        )
+        .join(
+            User,
+            User.id == StudentProfile.user_id,
+        )
+        .filter(
+            StudentApplication.tenant_id == college.tenant_id,
+            StudentProfile.tenant_id == college.tenant_id,
+            User.tenant_id == college.tenant_id,
+            ~StudentApplication.id.in_(existing_application_ids),
+        )
+    )
+
+    if search:
+        search_value = f"%{search.strip()}%"
+
+        query = query.filter(
+            StudentApplication.application_number.ilike(search_value)
+            |
+            User.full_name.ilike(search_value)
+            |
+            StudentApplication.course.ilike(search_value)
+            |
+            StudentApplication.branch.ilike(search_value)
+        )
+
+    rows = query.order_by(
+        StudentApplication.created_at.desc()
+    ).offset(skip).limit(limit).all()
+
+    return [
+        {
+            "id": application.id,
+            "application_id": application.id,
+            "application_number": application.application_number,
+            "student_profile_id": profile.id,
+            "student_number": profile.student_number,
+            "student_name": student.full_name,
+            "course": application.course,
+            "branch": application.branch,
+            "status": application.status,
+            "label": (
+                f"{application.application_number} - "
+                f"{student.full_name}"
+            ),
+        }
+        for application, profile, student in rows
+    ]
+
+
+# ============================================================
 # CREATE / ADD APPLICATION TO COLLEGE REVIEW QUEUE
+# POST /college/applications
 # ============================================================
 
 @router.post(
@@ -255,7 +531,103 @@ def create_college_application(
 
 
 # ============================================================
+# UPDATE COLLEGE APPLICATION
+# PUT /college/applications/{college_application_id}
+# ============================================================
+
+@router.put(
+    "/applications/{college_application_id}",
+    response_model=CollegeApplicationOut,
+)
+def update_college_application(
+    college_application_id: int,
+    payload: CollegeApplicationCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    record = get_application_or_404(
+        db,
+        college_application_id,
+        current_user,
+    )
+
+    new_college = get_college_or_404(
+        db,
+        payload.college_id,
+        current_user,
+    )
+
+    if not new_college.is_active:
+        raise HTTPException(400, "College is inactive")
+
+    # A college application cannot be moved to another tenant.
+    if new_college.tenant_id != record.tenant_id:
+        raise HTTPException(
+            400,
+            "College must belong to the same tenant",
+        )
+
+    application = validate_application_scope(
+        db,
+        new_college,
+        payload,
+    )
+
+    # Duplicate check, excluding the current record.
+    duplicate = db.query(CollegeApplication).filter(
+        CollegeApplication.tenant_id == new_college.tenant_id,
+        CollegeApplication.college_id == new_college.id,
+        CollegeApplication.application_id == application.id,
+        CollegeApplication.id != record.id,
+    ).first()
+
+    if duplicate:
+        raise HTTPException(
+            409,
+            "This student application is already added to this college",
+        )
+
+    old_values = {
+        "college_id": record.college_id,
+        "application_id": record.application_id,
+        "program_id": record.program_id,
+        "campus_id": record.campus_id,
+        "academic_session_id": record.academic_session_id,
+    }
+
+    record.college_id = new_college.id
+    record.application_id = application.id
+    record.program_id = payload.program_id
+    record.campus_id = payload.campus_id
+    record.academic_session_id = payload.academic_session_id
+    record.source = payload.source
+    record.priority = payload.priority
+    record.updated_by = current_user.id
+
+    add_activity(
+        db,
+        record,
+        action="application_updated",
+        user_id=current_user.id,
+        remarks=f"Application details updated. Previous values: {old_values}",
+    )
+
+    try:
+        db.commit()
+        db.refresh(record)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            409,
+            "Application update failed due to duplicate or invalid data",
+        )
+
+    return record
+
+
+# ============================================================
 # LIST COLLEGE APPLICATIONS
+# GET /college/applications
 # ============================================================
 
 @router.get(
@@ -343,6 +715,7 @@ def list_college_applications(
 
 # ============================================================
 # GET APPLICATION DETAILS
+# GET /college/applications/{college_application_id}
 # ============================================================
 
 @router.get(
@@ -363,6 +736,7 @@ def get_college_application(
 
 # ============================================================
 # ASSIGN APPLICATION TO STAFF
+# PATCH /college/applications/{id}/assign
 # ============================================================
 
 @router.patch(
@@ -433,6 +807,7 @@ def assign_college_application(
 
 # ============================================================
 # APPLICATION REVIEW / APPROVAL / REJECTION
+# PATCH /college/applications/{id}/review
 # ============================================================
 
 @router.patch(
@@ -515,6 +890,7 @@ def review_college_application(
 
 # ============================================================
 # UPDATE APPLICATION PRIORITY
+# PATCH /college/applications/{id}/priority
 # ============================================================
 
 @router.patch(
@@ -552,6 +928,7 @@ def update_application_priority(
 
 # ============================================================
 # APPLICATION ACTIVITY TIMELINE
+# GET /college/applications/{id}/activities
 # ============================================================
 
 @router.get(
