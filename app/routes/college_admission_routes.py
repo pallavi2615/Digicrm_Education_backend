@@ -11,7 +11,7 @@ from app.core.deps import get_current_user
 from app.models.user import User
 from app.models.college import College, CollegeUser
 from app.models.college_application import CollegeApplication
-from app.models.college_application_document import CollegeApplicationDocument
+from app.models.student_mgmt_ext import SmApplicationDocument
 from app.models.college_admission import (
     CollegeAdmission,
     CollegeAdmissionActivity,
@@ -585,6 +585,7 @@ def update_admission(
 # PATCH /college/admissions/{admission_id}/status
 # ============================================================
 
+
 @router.patch(
     "/admissions/{admission_id:int}/status",
     response_model=CollegeAdmissionOut,
@@ -613,46 +614,71 @@ def update_admission_status(
 
     if new_status not in allowed_transitions.get(old_status, []):
         raise HTTPException(
-            400,
-            f"Cannot change admission status from {old_status} to {new_status}",
+            status_code=400,
+            detail=(
+                f"Cannot change admission status "
+                f"from {old_status} to {new_status}"
+            ),
         )
 
     # Cancellation reason is mandatory.
     if new_status == "cancelled":
         if not payload.remarks or not payload.remarks.strip():
             raise HTTPException(
-                400,
-                "Cancellation reason is required",
+                status_code=400,
+                detail="Cancellation reason is required",
             )
 
         admission.cancellation_reason = payload.remarks.strip()
 
-    # Documents must be uploaded and approved before confirmation.
+    # Documents must be uploaded and verified before confirmation.
     if new_status == "confirmed":
-        documents = db.query(
-            CollegeApplicationDocument
-        ).filter(
-            CollegeApplicationDocument.tenant_id == admission.tenant_id,
-            CollegeApplicationDocument.college_application_id
-            == admission.college_application_id,
-        ).all()
 
-        if not documents:
+        # Get linked college application.
+        college_application = db.query(
+            CollegeApplication
+        ).filter(
+            CollegeApplication.id == admission.college_application_id,
+            CollegeApplication.tenant_id == admission.tenant_id,
+        ).first()
+
+        if not college_application:
             raise HTTPException(
-                400,
-                "Cannot confirm admission. No documents uploaded",
+                status_code=404,
+                detail="College application not found",
             )
 
-        unapproved_documents = [
+        # Fetch original student-uploaded documents.
+        documents = db.query(
+            SmApplicationDocument
+        ).filter(
+            SmApplicationDocument.tenant_id == admission.tenant_id,
+            SmApplicationDocument.application_id
+            == college_application.application_id,
+            SmApplicationDocument.file_url.isnot(None),
+        ).all()
+
+        # At least one uploaded document must exist.
+        if not documents:
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot confirm admission. No documents uploaded",
+            )
+
+        # Every uploaded document must be verified.
+        unverified_documents = [
             document
             for document in documents
-            if document.status != "approved"
+            if (document.status or "").upper() != "VERIFIED"
         ]
 
-        if unapproved_documents:
+        if unverified_documents:
             raise HTTPException(
-                400,
-                "Cannot confirm admission. All documents must be approved",
+                status_code=400,
+                detail=(
+                    "Cannot confirm admission. "
+                    "All uploaded documents must be verified"
+                ),
             )
 
         admission.confirmed_by = current_user.id
@@ -671,10 +697,23 @@ def update_admission_status(
         remarks=payload.remarks,
     )
 
-    db.commit()
-    db.refresh(admission)
+    try:
+        db.commit()
+        db.refresh(admission)
+
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Admission status update conflict",
+        )
+
+    except Exception:
+        db.rollback()
+        raise
 
     return admission
+
 
 
 # ============================================================

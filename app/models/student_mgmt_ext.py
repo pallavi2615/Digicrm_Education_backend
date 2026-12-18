@@ -64,8 +64,8 @@ class SmApplicationDocument(Base):
     document_type = Column(String(80), nullable=False)
     file_name = Column(String(255), nullable=True)
     file_url = Column(Text, nullable=True)                              # null until uploaded
-    status = Column(String(20), nullable=False, default="PENDING")      # PENDING / UPLOADED / VERIFIED / REJECTED
-    rejection_reason = Column(Text, nullable=True)
+    status = Column(String(20), nullable=False, default="PENDING")  # PENDING / UPLOADED / VERIFIED / REJECTED / REUPLOAD_REQUIRED
+    rejection_reason = Column(Text, nullable=True)  # College remarks are also returned as remarks to student/agent
     uploaded_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     uploaded_at = Column(DateTime(timezone=True), nullable=True)
     verified_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)

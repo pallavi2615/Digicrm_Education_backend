@@ -115,6 +115,12 @@ from app.routes import college_application_routes
 from app.routes import college_application_document_routes
 from app.routes import college_admission_routes
 from app.routes import college_student_routes
+from app.routes import counselling_management_routes
+from app.routes import college_student_services_routes
+from app.models.education_agent_partner import (
+    EducationPartner, EducationAgent, EducationPartnerCollege, EducationAgentCollege,
+)
+from app.routes import education_agent_partner_routes
 
 logger = logging.getLogger(__name__)
 
@@ -240,6 +246,10 @@ app.include_router(college_application_routes.router,prefix=settings.API_V1_PREF
 app.include_router(college_application_document_routes.router,prefix=settings.API_V1_PREFIX,)
 app.include_router(college_admission_routes.router,prefix=settings.API_V1_PREFIX,)
 app.include_router(college_student_routes.router,prefix=settings.API_V1_PREFIX,)
+app.include_router(counselling_management_routes.router,prefix=settings.API_V1_PREFIX)
+app.include_router(college_student_services_routes.router, prefix=settings.API_V1_PREFIX)
+app.include_router(education_agent_partner_routes.router, prefix=settings.API_V1_PREFIX)
+
 # Public webhook (no /api/v1 prefix)
 app.include_router(webhook_routes.router)                    
 

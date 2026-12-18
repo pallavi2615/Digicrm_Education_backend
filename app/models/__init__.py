@@ -102,6 +102,9 @@ from app.models.college_student import (
     CollegeStudent,
     CollegeStudentActivity,
 )
+from app.models.education_agent_partner import (
+    EducationPartner, EducationAgent, EducationPartnerCollege, EducationAgentCollege,
+)
 
 __all__ = [
     "Tenant",
@@ -205,4 +208,8 @@ __all__ = [
     "CollegeAdmissionActivity",
     "CollegeStudent",
     "CollegeStudentActivity",
+    "EducationPartner",
+    "EducationAgent",
+    "EducationPartnerCollege",
+    "EducationAgentCollege",
 ]

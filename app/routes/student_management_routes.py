@@ -48,6 +48,7 @@ from app.models.student_management import (
 from app.models.student_mgmt_ext import (
     SmCounsellingNeed, SmFollowup, SmApplicationDocument, SmEnrollment, SmFeePayment, SmStageHistory,
 )
+from app.schemas.student_management_document import DocumentUpload, VerifyIn
 
 router = APIRouter(prefix="/student", tags=["Student Management"])
 
@@ -883,17 +884,6 @@ class ApplicationStatusSchema(BaseModel):
     rejection_reason: Optional[str] = None
 
 
-class DocumentUpload(BaseModel):
-    document_type: str = Field(min_length=1, max_length=80)
-    file_url: str = Field(min_length=1)
-    file_name: Optional[str] = None
-
-
-class VerifyIn(BaseModel):
-    status: Literal["VERIFIED", "REJECTED"]
-    rejection_reason: Optional[str] = None
-
-
 def ser_app(a: StudentApplication) -> dict:
     return {"id": a.id, "application_number": a.application_number, "student_id": a.student_profile_id,
             "course": a.course or "", "branch": a.branch or "", "status": a.status,
@@ -903,10 +893,20 @@ def ser_app(a: StudentApplication) -> dict:
 
 
 def ser_doc(d: SmApplicationDocument) -> dict:
-    return {"id": d.id, "application_id": d.application_id, "document_type": d.document_type,
-            "file_name": d.file_name, "file_url": d.file_url, "status": d.status,
-            "rejection_reason": d.rejection_reason, "uploaded_at": _iso(d.uploaded_at),
-            "verified_at": _iso(d.verified_at)}
+    return {
+        "id": d.id,
+        "application_id": d.application_id,
+        "document_type": d.document_type,
+        "file_name": d.file_name,
+        "file_url": d.file_url,
+        "status": d.status,
+        "rejection_reason": d.rejection_reason,
+        "remarks": d.rejection_reason,
+        "uploaded_by": d.uploaded_by,
+        "uploaded_at": _iso(d.uploaded_at),
+        "verified_by": d.verified_by,
+        "verified_at": _iso(d.verified_at),
+    }
 
 
 def _app_or_404(db, t, app_id) -> StudentApplication:
@@ -920,7 +920,7 @@ def _sync_doc_counts(db, a: StudentApplication):
     D = SmApplicationDocument
     a.docs_total = db.query(func.count(D.id)).filter(D.application_id == a.id).scalar() or 0
     a.docs_uploaded = db.query(func.count(D.id)).filter(
-        D.application_id == a.id, D.file_url.isnot(None), D.status != "REJECTED").scalar() or 0
+        D.application_id == a.id, D.file_url.isnot(None), D.status.notin_(["REJECTED", "REUPLOAD_REQUIRED"])).scalar() or 0
 
 
 @router.get("/applications")
@@ -1062,7 +1062,7 @@ def upload_document(application_id: int, payload: DocumentUpload, db: Session = 
     dtype = payload.document_type.strip()
     # fill the checklist row of this type (pending or rejected), otherwise add an extra document
     doc = (db.query(D).filter(D.application_id == a.id, func.lower(D.document_type) == dtype.lower(),
-                              or_(D.file_url.is_(None), D.status == "REJECTED")).order_by(D.id).first())
+                              or_(D.file_url.is_(None), D.status.in_(["REJECTED", "REUPLOAD_REQUIRED"]))).order_by(D.id).first())
     try:
         if doc is None:
             doc = D(tenant_id=t, application_id=a.id, document_type=dtype)
@@ -1097,17 +1097,17 @@ def verify_document(doc_id: int, payload: VerifyIn, db: Session = Depends(get_db
     if not d.file_url:
         raise HTTPException(status_code=400, detail="Document is not uploaded yet")
     reason = (payload.rejection_reason or "").strip() or None
-    if payload.status == "REJECTED" and not reason:
-        raise HTTPException(status_code=400, detail="Rejection reason is required")
+    if payload.status in ("REJECTED", "REUPLOAD_REQUIRED") and not reason:
+        raise HTTPException(status_code=400, detail="Remarks are required for rejection or re-upload request")
     try:
         d.status = payload.status
-        d.rejection_reason = reason if payload.status == "REJECTED" else None
+        d.rejection_reason = reason if payload.status in ("REJECTED", "REUPLOAD_REQUIRED") else None
         d.verified_by, d.verified_at = current_user.id, datetime.now(timezone.utc)
         db.flush()
         a = db.query(StudentApplication).filter(StudentApplication.id == d.application_id).first()
         _sync_doc_counts(db, a)
-        if payload.status == "REJECTED" and a.status in ("under_review", "submitted"):
-            a.status = "docs_pending"          # student must re-upload
+        if payload.status in ("REJECTED", "REUPLOAD_REQUIRED") and a.status in ("under_review", "submitted"):
+            a.status = "docs_pending"          # student/agent must re-upload
         out = {**ser_doc(d), "application_status": a.status}
         db.commit()
         return out

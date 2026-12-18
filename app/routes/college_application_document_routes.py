@@ -1,690 +1,360 @@
+"""College Document & Eligibility Verification.
 
+Student Management (SmApplicationDocument) is the single source of truth.
+CollegeApplication.application_id points to StudentApplication.id, so college
+verification reads and updates the same document rows uploaded in Student Management.
+"""
 from datetime import datetime, timezone
-from pathlib import Path
-from uuid import uuid4
 
-from fastapi import (
-    APIRouter,
-    Depends,
-    HTTPException,
-    Query,
-    UploadFile,
-    File,
-    Form,
-)
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.db.database import get_db
 from app.core.deps import get_current_user
-
 from app.models.user import User
 from app.models.college import College, CollegeUser
-from app.models.college_application import CollegeApplication
-
-from app.models.college_application_document import (
-    CollegeApplicationDocument,
-    CollegeApplicationDocumentActivity,
+from app.models.college_application import (
+    CollegeApplication,
+    CollegeApplicationActivity,
 )
-
-from app.schemas.college_application_document import (
-    CollegeApplicationDocumentCreate,
-    CollegeApplicationDocumentVerify,
-    CollegeApplicationDocumentOut,
-    CollegeApplicationDocumentActivityOut,
-)
-
+from app.models.student_management import StudentApplication
+from app.models.student_mgmt_ext import SmApplicationDocument
+from app.schemas.college_application_document import CollegeApplicationDocumentVerify
 
 router = APIRouter(
     prefix="/college",
     tags=["College Document & Eligibility Verification"],
 )
 
-
-# ============================================================
-# CONFIGURATION
-# ============================================================
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-
-UPLOAD_ROOT = (
-    PROJECT_ROOT
-    / "uploads"
-)
-
-MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
-
-ALLOWED_EXTENSIONS = {
-    ".pdf",
-    ".jpg",
-    ".jpeg",
-    ".png",
+STATUS_TO_STUDENT = {
+    "pending": ["PENDING", "UPLOADED"],
+    "approved": ["VERIFIED"],
+    "rejected": ["REJECTED"],
+    "reupload_required": ["REUPLOAD_REQUIRED"],
+}
+STUDENT_TO_COLLEGE = {
+    "PENDING": "pending",
+    "UPLOADED": "pending",
+    "VERIFIED": "approved",
+    "REJECTED": "rejected",
+    "REUPLOAD_REQUIRED": "reupload_required",
 }
 
 
-# ============================================================
-# FILE VALIDATION
-# ============================================================
-
-def validate_file(file: UploadFile, content: bytes):
-
-    original_filename = file.filename or ""
-
-    extension = Path(original_filename).suffix.lower()
-
-    if extension not in ALLOWED_EXTENSIONS:
-        raise HTTPException(
-            status_code=400,
-            detail="Only PDF, JPG, JPEG and PNG files are allowed",
-        )
-
-    if not content:
-        raise HTTPException(
-            status_code=400,
-            detail="Uploaded file is empty",
-        )
-
-    if len(content) > MAX_FILE_SIZE:
-        raise HTTPException(
-            status_code=413,
-            detail="Maximum file size allowed is 10 MB",
-        )
-
-    # Validate actual file signature
-    if extension == ".pdf":
-        valid = content.startswith(b"%PDF-")
-
-    elif extension in (".jpg", ".jpeg"):
-        valid = content.startswith(b"\xff\xd8\xff")
-
-    elif extension == ".png":
-        valid = content.startswith(b"\x89PNG\r\n\x1a\n")
-
-    else:
-        valid = False
-
-    if not valid:
-        raise HTTPException(
-            status_code=400,
-            detail="File content does not match its extension",
-        )
-
-    return extension
-
-
-# ============================================================
-# COLLEGE ACCESS
-# ============================================================
-
-def get_college_or_404(
-    db: Session,
-    college_id: int,
-    user: User,
-):
-
-    if user.role == "super_admin":
-
-        college = db.query(College).filter(
-            College.id == college_id
-        ).first()
-
-    else:
-
+def get_college_or_404(db: Session, college_id: int, user: User):
+    query = db.query(College).filter(College.id == college_id)
+    if user.role != "super_admin":
         if not user.tenant_id:
-            raise HTTPException(
-                403,
-                "Tenant not found",
-            )
-
-        college = db.query(College).filter(
-            College.id == college_id,
-            College.tenant_id == user.tenant_id,
-        ).first()
-
+            raise HTTPException(status_code=403, detail="Tenant not found")
+        query = query.filter(College.tenant_id == user.tenant_id)
+    college = query.first()
     if not college:
-        raise HTTPException(
-            404,
-            "College not found",
-        )
-
-    if user.role in ("super_admin", "admin"):
-        return college
-
-    assignment = db.query(CollegeUser).filter(
-        CollegeUser.college_id == college.id,
-        CollegeUser.tenant_id == college.tenant_id,
-        CollegeUser.user_id == user.id,
-    ).first()
-
-    if not assignment:
-        raise HTTPException(
-            404,
-            "College not found",
-        )
-
+        raise HTTPException(status_code=404, detail="College not found")
+    if user.role not in ("super_admin", "admin"):
+        assignment = db.query(CollegeUser).filter(
+            CollegeUser.college_id == college.id,
+            CollegeUser.tenant_id == college.tenant_id,
+            CollegeUser.user_id == user.id,
+        ).first()
+        if not assignment:
+            raise HTTPException(status_code=404, detail="College not found")
     return college
 
 
-def get_college_application_or_404(
-    db: Session,
-    college_application_id: int,
-    user: User,
-):
-
-    query = db.query(CollegeApplication).filter(
-        CollegeApplication.id == college_application_id
-    )
-
+def get_college_application_or_404(db: Session, college_application_id: int, user: User):
+    query = db.query(CollegeApplication).filter(CollegeApplication.id == college_application_id)
     if user.role != "super_admin":
-
         if not user.tenant_id:
-            raise HTTPException(
-                403,
-                "Tenant not found",
-            )
+            raise HTTPException(status_code=403, detail="Tenant not found")
+        query = query.filter(CollegeApplication.tenant_id == user.tenant_id)
+    application = query.first()
+    if not application:
+        raise HTTPException(status_code=404, detail="College application not found")
+    get_college_or_404(db, application.college_id, user)
+    return application
 
-        query = query.filter(
-            CollegeApplication.tenant_id == user.tenant_id
-        )
 
-    record = query.first()
-
-    if not record:
-        raise HTTPException(
-            404,
-            "College application not found",
-        )
-
-    get_college_or_404(
-        db,
-        record.college_id,
-        user,
+def get_document_and_application_or_404(db: Session, document_id: int, user: User):
+    query = (
+        db.query(SmApplicationDocument, CollegeApplication)
+        .join(CollegeApplication, CollegeApplication.application_id == SmApplicationDocument.application_id)
+        .filter(SmApplicationDocument.id == document_id)
     )
-
-    return record
-
-
-def get_document_or_404(
-    db: Session,
-    document_id: int,
-    user: User,
-):
-
-    query = db.query(CollegeApplicationDocument).filter(
-        CollegeApplicationDocument.id == document_id
-    )
-
     if user.role != "super_admin":
-
         if not user.tenant_id:
-            raise HTTPException(
-                403,
-                "Tenant not found",
-            )
-
+            raise HTTPException(status_code=403, detail="Tenant not found")
         query = query.filter(
-            CollegeApplicationDocument.tenant_id == user.tenant_id
+            SmApplicationDocument.tenant_id == user.tenant_id,
+            CollegeApplication.tenant_id == user.tenant_id,
         )
+    rows = query.order_by(CollegeApplication.id.asc()).all()
+    for document, application in rows:
+        try:
+            get_college_or_404(db, application.college_id, user)
+            return document, application
+        except HTTPException:
+            continue
+    raise HTTPException(status_code=404, detail="Application document not found")
 
-    document = query.first()
 
-    if not document:
-        raise HTTPException(
-            404,
-            "Application document not found",
-        )
+def serialize_document(document: SmApplicationDocument, application: CollegeApplication):
+    return {
+        "id": document.id,
+        "tenant_id": document.tenant_id,
+        "college_application_id": application.id,
+        "application_id": document.application_id,
+        "document_type": document.document_type,
+        "document_name": document.file_name or document.document_type,
+        "document_url": document.file_url,
+        "file_name": document.file_name,
+        "file_url": document.file_url,
+        "document_number": None,
+        "status": STUDENT_TO_COLLEGE.get((document.status or "PENDING").upper(), "pending"),
+        "remarks": document.rejection_reason,
+        "rejection_reason": document.rejection_reason,
+        "uploaded_by": document.uploaded_by,
+        "verified_by": document.verified_by,
+        "verified_at": document.verified_at,
+        "created_at": document.uploaded_at,
+        "updated_at": document.verified_at or document.uploaded_at,
+    }
 
-    get_college_application_or_404(
-        db,
-        document.college_application_id,
-        user,
+
+def get_application_documents(db: Session, application: CollegeApplication, status=None, document_type=None):
+    query = db.query(SmApplicationDocument).filter(
+        SmApplicationDocument.tenant_id == application.tenant_id,
+        SmApplicationDocument.application_id == application.application_id,
+        SmApplicationDocument.file_url.isnot(None),
+    )
+    if status:
+        normalized = status.strip().lower()
+        allowed = STATUS_TO_STUDENT.get(normalized)
+        if allowed:
+            query = query.filter(SmApplicationDocument.status.in_(allowed))
+        else:
+            query = query.filter(SmApplicationDocument.status == status.upper())
+    if document_type:
+        query = query.filter(SmApplicationDocument.document_type.ilike(document_type.strip()))
+    return query.order_by(SmApplicationDocument.uploaded_at.desc(), SmApplicationDocument.id.desc())
+
+def auto_update_college_application_status(
+    db: Session,
+    application: CollegeApplication,
+    performed_by: int,
+):
+    """
+    Automatically approve CollegeApplication when all uploaded
+    documents of the linked StudentApplication are VERIFIED.
+    """
+
+    documents = db.query(SmApplicationDocument).filter(
+        SmApplicationDocument.tenant_id == application.tenant_id,
+        SmApplicationDocument.application_id == application.application_id,
+        SmApplicationDocument.file_url.isnot(None),
+    ).all()
+
+    # At least one uploaded document must exist.
+    if not documents:
+        return False
+
+    # Every uploaded document must be VERIFIED.
+    all_approved = all(
+        (document.status or "").upper() == "VERIFIED"
+        for document in documents
     )
 
-    return document
+    if not all_approved:
+        return False
 
+    # Never overwrite manually rejected or withdrawn applications.
+    if application.review_status in ("rejected", "withdrawn"):
+        return False
 
-# ============================================================
-# DOCUMENT ACTIVITY
-# ============================================================
+    # Already approved: no duplicate activity.
+    if application.review_status == "approved":
+        return False
 
-def add_document_activity(
-    db: Session,
-    document: CollegeApplicationDocument,
-    action: str,
-    user_id: int,
-    old_status=None,
-    new_status=None,
-    remarks=None,
-):
+    old_status = application.review_status
 
-    activity = CollegeApplicationDocumentActivity(
-        tenant_id=document.tenant_id,
-        document_id=document.id,
-        action=action,
+    application.review_status = "approved"
+    application.updated_by = performed_by
+
+    activity = CollegeApplicationActivity(
+        tenant_id=application.tenant_id,
+        college_application_id=application.id,
+        action="application_auto_approved_documents_verified",
         old_status=old_status,
-        new_status=new_status,
-        remarks=remarks,
-        performed_by=user_id,
+        new_status="approved",
+        remarks=(
+            "Application automatically approved because "
+            "all uploaded student documents are verified."
+        ),
+        performed_by=performed_by,
     )
 
     db.add(activity)
 
+    return True
 
-# ============================================================
-# 1. UPLOAD ACTUAL DOCUMENT FILE
-# ============================================================
-
-@router.post(
-    "/applications/{college_application_id}/documents/upload",
-    response_model=CollegeApplicationDocumentOut,
-    status_code=201,
-)
-async def upload_application_document(
-    college_application_id: int,
-    document_type: str = Form(...),
-    document_number: str = Form(None),
-    remarks: str = Form(None),
-    file: UploadFile = File(...),
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-
-    if not document_type or len(document_type.strip()) < 2:
-        raise HTTPException(422, "Document type must contain at least 2 characters")
-
-    if len(document_type.strip()) > 100:
-        raise HTTPException(422, "Document type cannot exceed 100 characters")
-
-    application = get_college_application_or_404(
-        db,
-        college_application_id,
-        current_user,
-    )
-
-    content = await file.read(MAX_FILE_SIZE + 1)
-
-    extension = validate_file(file, content)
-
-    # UUID filename, original filename is never used
-    filename = f"{uuid4()}{extension}"
-
-    upload_directory = UPLOAD_ROOT / "college_documents"
-    upload_directory.mkdir(parents=True, exist_ok=True)
-
-    file_path = upload_directory / filename
-
-    document_url = "/uploads/college_documents/" + filename
-
-    try:
-        with open(file_path, "wb") as uploaded_file:
-            uploaded_file.write(content)
-
-        document = CollegeApplicationDocument(
-            tenant_id=application.tenant_id,
-            college_application_id=application.id,
-            document_type=document_type.strip(),
-            document_name=filename,
-            document_url=document_url,
-            document_number=document_number.strip() if document_number else None,
-            status="pending",
-            remarks=remarks.strip() if remarks else None,
-            uploaded_by=current_user.id,
-        )
-
-        db.add(document)
-        db.flush()
-
-        add_document_activity(
-            db,
-            document,
-            action="document_submitted",
-            user_id=current_user.id,
-            new_status="pending",
-            remarks=remarks or "Document uploaded for verification",
-        )
-
-        db.commit()
-        db.refresh(document)
-
-        return document
-
-    except Exception:
-        db.rollback()
-        if file_path.exists():
-            file_path.unlink()
-        raise HTTPException(status_code=500, detail="Document upload failed")
-
-    finally:
-        await file.close()
-
-# ============================================================
-# 6. RE-UPLOAD REJECTED / CORRECTION REQUIRED DOCUMENT
-# POST /college/applications/documents/{document_id}/reupload
-# ============================================================
-
-@router.post(
-    "/applications/documents/{document_id}/reupload",
-    response_model=CollegeApplicationDocumentOut,
-)
-async def reupload_application_document(
-    document_id: int,
-    file: UploadFile = File(...),
-    remarks: str = Form(None),
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    document = get_document_or_404(
-        db,
-        document_id,
-        current_user,
-    )
-
-    # Only rejected or re-upload-required documents can be re-uploaded.
-    if document.status not in ("rejected", "reupload_required"):
-        raise HTTPException(
-            400,
-            "Only rejected or re-upload-required documents can be re-uploaded",
-        )
-
-    content = await file.read(MAX_FILE_SIZE + 1)
-
-    extension = validate_file(file, content)
-
-    filename = f"{uuid4()}{extension}"
-
-    upload_directory = UPLOAD_ROOT / "college_documents"
-    upload_directory.mkdir(parents=True, exist_ok=True)
-
-    new_file_path = upload_directory / filename
-
-    new_document_url = "/uploads/college_documents/" + filename
-
-    old_document_url = document.document_url
-
-    try:
-        # Save new uploaded file.
-        with open(new_file_path, "wb") as uploaded_file:
-            uploaded_file.write(content)
-
-        old_status = document.status
-
-        # Update existing document record.
-        document.document_name = filename
-        document.document_url = new_document_url
-        document.status = "pending"
-
-        document.remarks = (
-            remarks.strip()
-            if remarks and remarks.strip()
-            else "Document re-uploaded for verification"
-        )
-
-        # Reset previous verification information.
-        document.verified_by = None
-        document.verified_at = None
-
-        document.uploaded_by = current_user.id
-
-        add_document_activity(
-            db=db,
-            document=document,
-            action="document_reuploaded",
-            user_id=current_user.id,
-            old_status=old_status,
-            new_status="pending",
-            remarks=document.remarks,
-        )
-
-        db.commit()
-        db.refresh(document)
-
-        # Delete old physical file only after successful DB commit.
-        if old_document_url:
-            old_file_path = (
-                PROJECT_ROOT
-                / old_document_url.lstrip("/")
-            )
-
-            if (
-                old_file_path.exists()
-                and old_file_path != new_file_path
-            ):
-                old_file_path.unlink()
-
-        return document
-
-    except Exception:
-        db.rollback()
-
-        if new_file_path.exists():
-            new_file_path.unlink()
-
-        raise HTTPException(
-            status_code=500,
-            detail="Document re-upload failed",
-        )
-
-    finally:
-        await file.close()
-
-# ============================================================
-# 2. SUBMIT DOCUMENT RECORD (OLD JSON API)
-# ============================================================
-
-@router.post(
-    "/applications/documents",
-    response_model=CollegeApplicationDocumentOut,
-    status_code=201,
-)
-def create_application_document(
-    payload: CollegeApplicationDocumentCreate,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-
-    application = get_college_application_or_404(
-        db,
-        payload.college_application_id,
-        current_user,
-    )
-
-    document = CollegeApplicationDocument(
-        tenant_id=application.tenant_id,
-        college_application_id=application.id,
-        document_type=payload.document_type.strip(),
-        document_name=payload.document_name.strip(),
-        document_url=payload.document_url.strip(),
-        document_number=payload.document_number,
-        status="pending",
-        uploaded_by=current_user.id,
-    )
-
-    db.add(document)
-    db.flush()
-
-    add_document_activity(
-        db,
-        document,
-        action="document_submitted",
-        user_id=current_user.id,
-        new_status="pending",
-        remarks="Document submitted for verification",
-    )
-
-    db.commit()
-    db.refresh(document)
-
-    return document
+# Upload is intentionally done only through Student Management. These legacy
+# College upload URLs remain registered to give a clear response to old clients.
+@router.post("/applications/{college_application_id}/documents/upload")
+async def upload_application_document(college_application_id: int, current_user: User = Depends(get_current_user),
+                                      db: Session = Depends(get_db)):
+    get_college_application_or_404(db, college_application_id, current_user)
+    raise HTTPException(status_code=409, detail="Upload this document from Student Management. College Verification is for review only.")
 
 
-# ============================================================
-# 3. LIST APPLICATION DOCUMENTS
-# ============================================================
+@router.post("/applications/documents")
+def create_application_document(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    raise HTTPException(status_code=409, detail="Upload this document from Student Management. College Verification is for review only.")
 
-@router.get(
-    "/applications/{college_application_id}/documents",
-    response_model=list[CollegeApplicationDocumentOut],
-)
+
+@router.post("/applications/documents/{document_id}/reupload")
+def reupload_application_document(document_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    get_document_and_application_or_404(db, document_id, current_user)
+    raise HTTPException(status_code=409, detail="Re-upload this document from Student Management using the same document type.")
+
+
+@router.get("/applications/{college_application_id}/documents")
 def list_application_documents(
     college_application_id: int,
     status: str = Query(default=None),
     document_type: str = Query(default=None),
     skip: int = Query(default=0, ge=0),
-    limit: int = Query(default=20, ge=1, le=100),
+    limit: int = Query(default=100, ge=1, le=500),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-
-    application = get_college_application_or_404(
-        db,
-        college_application_id,
-        current_user,
-    )
-
-    query = db.query(CollegeApplicationDocument).filter(
-        CollegeApplicationDocument.tenant_id == application.tenant_id,
-        CollegeApplicationDocument.college_application_id == application.id,
-    )
-
-    if status:
-        query = query.filter(
-            CollegeApplicationDocument.status == status
-        )
-
-    if document_type:
-        query = query.filter(
-            CollegeApplicationDocument.document_type == document_type
-        )
-
-    return (
-        query
-        .order_by(CollegeApplicationDocument.created_at.desc())
-        .offset(skip)
-        .limit(limit)
-        .all()
-    )
+    application = get_college_application_or_404(db, college_application_id, current_user)
+    rows = get_application_documents(db, application, status, document_type).offset(skip).limit(limit).all()
+    return [serialize_document(document, application) for document in rows]
 
 
-# ============================================================
-# 4. GET DOCUMENT DETAILS
-# ============================================================
-
-@router.get(
-    "/applications/documents/{document_id}",
-    response_model=CollegeApplicationDocumentOut,
-)
-def get_application_document(
-    document_id: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-
-    return get_document_or_404(
-        db,
-        document_id,
-        current_user,
-    )
+@router.get("/applications/documents/{document_id}")
+def get_application_document(document_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    document, application = get_document_and_application_or_404(db, document_id, current_user)
+    return serialize_document(document, application)
 
 
-# ============================================================
-# 5. VERIFY / REJECT / REQUEST RE-UPLOAD
-# ============================================================
-
-@router.patch(
-    "/applications/documents/{document_id}/verify",
-    response_model=CollegeApplicationDocumentOut,
-)
+@router.patch("/applications/documents/{document_id}/verify")
 def verify_application_document(
     document_id: int,
     payload: CollegeApplicationDocumentVerify,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-
-    document = get_document_or_404(
+    document, application = get_document_and_application_or_404(
         db,
         document_id,
         current_user,
     )
 
-    if document.status == "approved":
+    status = payload.status.strip().lower()
+    remarks = (payload.remarks or "").strip() or None
+
+    if status not in ("approved", "rejected", "reupload_required"):
         raise HTTPException(
-            400,
-            "Approved document cannot be verified again",
+            status_code=422,
+            detail="status must be approved, rejected or reupload_required",
         )
 
-    if document.status == "rejected":
+    if status in ("rejected", "reupload_required") and not remarks:
         raise HTTPException(
-            400,
-            "Rejected document cannot be verified again",
+            status_code=422,
+            detail="Remarks are required for rejection or re-upload request",
         )
 
-    if payload.status in ("rejected", "reupload_required"):
-
-        if not payload.remarks or not payload.remarks.strip():
-            raise HTTPException(
-                422,
-                "Remarks are required for rejection or re-upload request",
-            )
+    if status == "approved" and not document.file_url:
+        raise HTTPException(
+            status_code=400,
+            detail="Document has not been uploaded",
+        )
 
     old_status = document.status
 
-    document.status = payload.status
-    document.remarks = payload.remarks
+    document.status = {
+        "approved": "VERIFIED",
+        "rejected": "REJECTED",
+        "reupload_required": "REUPLOAD_REQUIRED",
+    }[status]
+
+    document.rejection_reason = (
+        remarks if status in ("rejected", "reupload_required") else None
+    )
+
     document.verified_by = current_user.id
     document.verified_at = datetime.now(timezone.utc)
 
-    add_document_activity(
-        db,
-        document,
-        action=(
-            "document_approved"
-            if payload.status == "approved"
-            else "document_rejected"
-            if payload.status == "rejected"
-            else "document_reupload_requested"
-        ),
-        user_id=current_user.id,
-        old_status=old_status,
-        new_status=payload.status,
-        remarks=payload.remarks,
-    )
+    application_auto_approved = False
 
-    db.commit()
-    db.refresh(document)
+    try:
+        db.flush()
 
-    return document
+        # Update original StudentApplication status/counters.
+        student_application = db.query(StudentApplication).filter(
+            StudentApplication.id == document.application_id,
+            StudentApplication.tenant_id == document.tenant_id,
+        ).first()
+
+        if student_application:
+
+            if (
+                status in ("rejected", "reupload_required")
+                and student_application.status in ("under_review", "submitted")
+            ):
+                student_application.status = "docs_pending"
+
+            total = db.query(SmApplicationDocument).filter(
+                SmApplicationDocument.tenant_id == document.tenant_id,
+                SmApplicationDocument.application_id == student_application.id,
+            ).count()
+
+            uploaded = db.query(SmApplicationDocument).filter(
+                SmApplicationDocument.tenant_id == document.tenant_id,
+                SmApplicationDocument.application_id == student_application.id,
+                SmApplicationDocument.file_url.isnot(None),
+                SmApplicationDocument.status.notin_(
+                    ["REJECTED", "REUPLOAD_REQUIRED"]
+                ),
+            ).count()
+
+            student_application.docs_total = total
+            student_application.docs_uploaded = uploaded
+
+        # AUTO UPDATE COLLEGE APPLICATION STATUS.
+        if status == "approved":
+            application_auto_approved = (
+                auto_update_college_application_status(
+                    db=db,
+                    application=application,
+                    performed_by=current_user.id,
+                )
+            )
+
+        db.commit()
+        db.refresh(document)
+        db.refresh(application)
+
+    except Exception:
+        db.rollback()
+        raise
+
+    response = serialize_document(document, application)
+
+    # Additional response information.
+    response["college_application_review_status"] = application.review_status
+    response["college_application_auto_approved"] = application_auto_approved
+
+    return response
 
 
-# ============================================================
-# 6. DOCUMENT VERIFICATION HISTORY
-# ============================================================
-
-@router.get(
-    "/applications/documents/{document_id}/history",
-    response_model=list[CollegeApplicationDocumentActivityOut],
-)
-def get_document_verification_history(
-    document_id: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-
-    document = get_document_or_404(
-        db,
-        document_id,
-        current_user,
-    )
-
-    return (
-        db.query(CollegeApplicationDocumentActivity)
-        .filter(
-            CollegeApplicationDocumentActivity.tenant_id
-            == document.tenant_id,
-            CollegeApplicationDocumentActivity.document_id
-            == document.id,
-        )
-        .order_by(
-            CollegeApplicationDocumentActivity.created_at.desc()
-        )
-        .all()
-    )
+@router.get("/applications/documents/{document_id}/history")
+def get_document_verification_history(document_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    document, application = get_document_and_application_or_404(db, document_id, current_user)
+    return {
+        "document_id": document.id,
+        "message": "Verification history is not stored in the Student Management document table.",
+        "history": [],
+        "current_document": serialize_document(document, application),
+    }
